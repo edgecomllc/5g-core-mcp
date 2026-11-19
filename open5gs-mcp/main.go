@@ -1,0 +1,103 @@
+package main
+
+import (
+	"context"
+	"crypto/subtle"
+	"flag"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"strings"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+type Input struct {
+	Source string `json:"source,omitempty" jsonschema:"where to look: processes (default) or docker"`
+}
+
+type Output struct {
+	Summary    string      `json:"summary"`
+	Source     string      `json:"source"`
+	AllUp      bool        `json:"all_up"`
+	Up         int         `json:"up"`
+	Down       int         `json:"down"`
+	Components []Component `json:"components"`
+}
+
+func Status(ctx context.Context, req *mcp.CallToolRequest, in Input) (*mcp.CallToolResult, Output, error) {
+	src := in.Source
+	if src == "" {
+		src = "processes"
+	}
+	var comps []Component
+	var err error
+	switch src {
+	case "processes":
+		comps, err = checkProcesses()
+	case "docker":
+		comps, err = checkDocker()
+	default:
+		err = fmt.Errorf("неизвестный source %q: допустимо processes или docker", src)
+	}
+	if err != nil {
+		return nil, Output{}, err
+	}
+
+	out := Output{Source: src, Components: comps}
+	var down []string
+	for _, c := range comps {
+		if c.State == "up" {
+			out.Up++
+		} else {
+			out.Down++
+			down = append(down, c.Name)
+		}
+	}
+	out.AllUp = out.Down == 0
+	out.Summary = fmt.Sprintf("Open5GS (%s): %d up, %d down", src, out.Up, out.Down)
+	if len(down) > 0 {
+		out.Summary += ". Не работают: " + strings.Join(down, ", ")
+	}
+	return nil, out, nil
+}
+
+func requireToken(token string, next http.Handler) http.Handler {
+	want := []byte("Bearer " + token)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), want) != 1 {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func main() {
+	addr := flag.String("http", "", "адрес для HTTP, например 0.0.0.0:8765; без флага — stdio")
+	flag.Parse()
+
+	server := mcp.NewServer(&mcp.Implementation{Name: "open5gs-mcp", Version: "v0.0.1"}, nil)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "open5gs_status",
+		Description: "Проверяет, какие компоненты ядра Open5GS работают (up) и какие нет (down). Только чтение.",
+	}, Status)
+	registerBackupTools(server) // core_backup, core_restore (backup.go)
+
+	if *addr == "" {
+		if err := server.Run(context.Background(), &mcp.StdioTransport{}); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+
+	token := os.Getenv("MCP_TOKEN")
+	if token == "" {
+		log.Fatal("задайте MCP_TOKEN: без токена HTTP-сервер не запускается")
+	}
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
+	http.Handle("/mcp", requireToken(token, handler))
+	log.Printf("open5gs-mcp: http://%s/mcp", *addr)
+	log.Fatal(http.ListenAndServe(*addr, nil))
+}
