@@ -1,0 +1,13 @@
+# XDP programs go on both interfaces: GTP-U from the gNB arrives on ran (N3),
+# packets for UEs arrive from the NAT on core (N6).
+interface_name: [ran, core]
+# Driver-independent mode. Docker veth pairs are not a target for native XDP here.
+xdp_attach_mode: generic
+# The default is 127.0.0.1:8805, which the SMF in another container cannot reach.
+pfcp_address: :8805
+pfcp_node_id: 10.2.0.3
+n3_address: 10.1.0.3
+# eUPF allocates the uplink tunnel endpoint itself and hands out n3_address.
+# Without it the SMF tells the gNB to send GTP-U to the PFCP address, 10.2.0.3,
+# which is not reachable from ran_net.
+feature_ftup: true

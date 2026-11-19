@@ -1,0 +1,10 @@
+[Unit]
+Description=Wake every CPU every 10 ms so that timers fire on time (5G lab workaround)
+
+[Service]
+ExecStart=/usr/local/bin/keep-awake
+DynamicUser=yes
+Restart=always
+
+[Install]
+WantedBy=multi-user.target

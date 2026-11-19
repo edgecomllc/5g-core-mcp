@@ -1,0 +1,23 @@
+# PLMN 999/70 is a test network. The core (amf.yaml) and the UE use the same one.
+mcc: '999'
+mnc: '70'
+# 36-bit NR cell identity. The first idLength bits are the gNB ID, the rest the cell.
+nci: '0x000000010'
+idLength: 32
+tac: 1
+
+# The simulated radio link to nr-ue, which runs in the same container.
+linkIp: 127.0.0.1
+ngapIp: 10.1.0.2
+gtpIp: 10.1.0.2
+
+# The NAT container. It forwards NGAP to the AMF at 10.2.0.5.
+amfConfigs:
+  - address: 10.1.0.1
+    port: 38412
+
+slices:
+  - sst: 1
+
+# Open5GS and UERANSIM disagree on the SCTP stream of some NGAP messages.
+ignoreStreamIds: true

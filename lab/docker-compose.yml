@@ -1,0 +1,331 @@
+name: 5g
+
+# Shared by the Open5GS network functions.
+x-nf: &nf
+  # Logs live in memory, so every start is a fresh install.
+  tmpfs:
+    - /var/log/open5gs
+  healthcheck:
+    # Healthy once the NRF lists the function as registered, see open5gs/healthcheck.sh.
+    test: ["CMD", "/healthcheck.sh"]
+    start_period: 60s
+    start_interval: 1s
+
+services:
+  nat:
+    build: ./nat
+    image: 5g/nat
+    container_name: nat
+    init: true
+    cap_add:
+      - NET_ADMIN
+    sysctls:
+      net.ipv4.ip_forward: "1"
+    networks:
+      ran_net:
+        ipv4_address: 10.1.0.1
+        interface_name: ran
+      core_net:
+        ipv4_address: 10.2.0.1
+        interface_name: core
+        # The default route, so UE traffic to the internet leaves through core.
+        gw_priority: 1
+
+  eupf:
+    build: ./eupf
+    image: 5g/eupf:0.7.2
+    container_name: eupf
+    # Needed for eBPF/XDP, for mounting a private bpf filesystem and for per-interface sysctls.
+    privileged: true
+    sysctls:
+      net.ipv4.ip_forward: "1"
+    healthcheck:
+      # Healthy once the SMF has set up the PFCP association.
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/api/v1/pfcp_associations | grep -q 10.2.0.4"]
+      # eUPF logs every API request, so check rarely once healthy.
+      interval: 5m
+      start_period: 60s
+      start_interval: 1s
+    networks:
+      ran_net:
+        ipv4_address: 10.1.0.3
+        interface_name: ran
+      core_net:
+        ipv4_address: 10.2.0.3
+        interface_name: core
+
+  mongodb:
+    build:
+      context: ./open5gs
+      target: mongodb
+    image: 5g/mongodb:8.0.34
+    container_name: mongodb
+    init: true
+    # The database and its log live in memory, so every start has no subscribers.
+    tmpfs:
+      - /var/lib/mongodb
+      - /var/log/mongodb
+    healthcheck:
+      # Healthy once the WebUI account is in. mongosh is slow to start, so check rarely after that.
+      test: ["CMD", "mongosh", "--quiet", "open5gs", "--eval", "quit(db.accounts.countDocuments() ? 0 : 1)"]
+      interval: 5m
+      start_period: 60s
+      start_interval: 1s
+    networks:
+      core_net:
+        ipv4_address: 10.2.0.30
+        interface_name: core
+
+  nrf:
+    <<: *nf
+    build:
+      context: ./open5gs
+      target: nf
+      args:
+        NF: nrf
+    image: 5g/open5gs-nrf:2.8.0
+    container_name: nrf
+    networks:
+      core_net:
+        ipv4_address: 10.2.0.10
+        interface_name: core
+
+  scp:
+    <<: *nf
+    build:
+      context: ./open5gs
+      target: nf
+      args:
+        NF: scp
+    image: 5g/open5gs-scp:2.8.0
+    container_name: scp
+    depends_on:
+      nrf:
+        condition: service_healthy
+    networks:
+      core_net:
+        ipv4_address: 10.2.0.200
+        interface_name: core
+
+  ausf:
+    <<: *nf
+    build:
+      context: ./open5gs
+      target: nf
+      args:
+        NF: ausf
+    image: 5g/open5gs-ausf:2.8.0
+    container_name: ausf
+    depends_on:
+      scp:
+        condition: service_healthy
+    networks:
+      core_net:
+        ipv4_address: 10.2.0.11
+        interface_name: core
+
+  udm:
+    <<: *nf
+    build:
+      context: ./open5gs
+      target: nf
+      args:
+        NF: udm
+    image: 5g/open5gs-udm:2.8.0
+    container_name: udm
+    depends_on:
+      scp:
+        condition: service_healthy
+    networks:
+      core_net:
+        ipv4_address: 10.2.0.12
+        interface_name: core
+
+  udr:
+    <<: *nf
+    build:
+      context: ./open5gs
+      target: nf
+      args:
+        NF: udr
+    image: 5g/open5gs-udr:2.8.0
+    container_name: udr
+    depends_on:
+      scp:
+        condition: service_healthy
+      mongodb:
+        condition: service_healthy
+    networks:
+      core_net:
+        ipv4_address: 10.2.0.20
+        interface_name: core
+
+  pcf:
+    <<: *nf
+    build:
+      context: ./open5gs
+      target: nf
+      args:
+        NF: pcf
+    image: 5g/open5gs-pcf:2.8.0
+    container_name: pcf
+    depends_on:
+      scp:
+        condition: service_healthy
+      mongodb:
+        condition: service_healthy
+    networks:
+      core_net:
+        ipv4_address: 10.2.0.13
+        interface_name: core
+
+  nssf:
+    <<: *nf
+    build:
+      context: ./open5gs
+      target: nf
+      args:
+        NF: nssf
+    image: 5g/open5gs-nssf:2.8.0
+    container_name: nssf
+    depends_on:
+      scp:
+        condition: service_healthy
+    networks:
+      core_net:
+        ipv4_address: 10.2.0.14
+        interface_name: core
+
+  bsf:
+    <<: *nf
+    build:
+      context: ./open5gs
+      target: nf
+      args:
+        NF: bsf
+    image: 5g/open5gs-bsf:2.8.0
+    container_name: bsf
+    depends_on:
+      scp:
+        condition: service_healthy
+    networks:
+      core_net:
+        ipv4_address: 10.2.0.15
+        interface_name: core
+
+  amf:
+    <<: *nf
+    build:
+      context: ./open5gs
+      target: nf
+      args:
+        NF: amf
+    image: 5g/open5gs-amf:2.8.0
+    container_name: amf
+    depends_on:
+      scp:
+        condition: service_healthy
+    networks:
+      core_net:
+        ipv4_address: 10.2.0.5
+        interface_name: core
+
+  smf:
+    <<: *nf
+    build:
+      context: ./open5gs
+      target: nf
+      args:
+        NF: smf
+    image: 5g/open5gs-smf:2.8.0
+    container_name: smf
+    depends_on:
+      scp:
+        condition: service_healthy
+      # Started first, so that the SMF's first PFCP association request finds it listening.
+      eupf:
+        condition: service_started
+    networks:
+      core_net:
+        ipv4_address: 10.2.0.4
+        interface_name: core
+
+  webui:
+    build:
+      context: ./open5gs
+      target: webui
+    image: 5g/open5gs-webui:2.8.0
+    container_name: webui
+    init: true
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    environment:
+      DB_URI: mongodb://10.2.0.30/open5gs
+    # Default login admin / 1423. Host-local only.
+    ports:
+      - "127.0.0.1:9999:9999"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:9999"]
+      start_period: 60s
+      start_interval: 1s
+    networks:
+      core_net:
+        ipv4_address: 10.2.0.31
+        interface_name: core
+
+  ueransim:
+    build: ./ueransim
+    image: 5g/ueransim:3.3.0
+    container_name: ueransim
+    init: true
+    depends_on:
+      - nat
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    # nr-cli finds running gNBs and UEs through files here. Stale ones would outlive a restart.
+    tmpfs:
+      - /tmp
+    networks:
+      ran_net:
+        ipv4_address: 10.1.0.2
+        interface_name: ran
+
+  mcp:
+    build: ./mcp
+    image: 5g/mcp
+    container_name: mcp
+    # Only started with the mcp profile, for example COMPOSE_PROFILES=mcp in .env. See mcp/README.md.
+    profiles:
+      - mcp
+    depends_on:
+      - mongodb
+    environment:
+      MONGODB_URI: mongodb://10.2.0.30/open5gs
+      MCP_TOKEN: ${MCP_TOKEN:-}
+    healthcheck:
+      # The port opens once the server has started. A bare connection leaves no line in the access log.
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8000), 2)"]
+      start_period: 30s
+      start_interval: 1s
+    # On all of the host's addresses, so that Cursor on another machine can connect.
+    ports:
+      - "8000:8000"
+    networks:
+      core_net:
+        ipv4_address: 10.2.0.32
+        interface_name: core
+
+networks:
+  ran_net:
+    ipam:
+      config:
+        - subnet: 10.1.0.0/24
+          gateway: 10.1.0.254
+  core_net:
+    ipam:
+      config:
+        - subnet: 10.2.0.0/24
+          gateway: 10.2.0.254

@@ -1,0 +1,16 @@
+logger:
+  file:
+    path: /var/log/open5gs/scp.log
+
+global:
+  max:
+    ue: 1024
+
+scp:
+  sbi:
+    server:
+      - address: 10.2.0.200
+        port: 7777
+    client:
+      nrf:
+        - uri: http://10.2.0.10:7777
