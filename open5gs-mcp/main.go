@@ -11,6 +11,9 @@ import (
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type Input struct {
@@ -35,9 +38,9 @@ func Status(ctx context.Context, req *mcp.CallToolRequest, in Input) (*mcp.CallT
 	var err error
 	switch src {
 	case "processes":
-		comps, err = checkProcesses()
+		comps, err = checkProcesses(ctx)
 	case "docker":
-		comps, err = checkDocker()
+		comps, err = checkDocker(ctx)
 	default:
 		err = fmt.Errorf("неизвестный source %q: допустимо processes или docker", src)
 	}
@@ -59,6 +62,13 @@ func Status(ctx context.Context, req *mcp.CallToolRequest, in Input) (*mcp.CallT
 	out.Summary = fmt.Sprintf("Open5GS (%s): %d up, %d down", src, out.Up, out.Down)
 	if len(down) > 0 {
 		out.Summary += ". Не работают: " + strings.Join(down, ", ")
+	}
+
+	// итог проверки — в спан вызова: в Jaeger он красный, если что-то down
+	span := trace.SpanFromContext(ctx)
+	span.SetAttributes(attribute.Int("open5gs.up", out.Up), attribute.Int("open5gs.down", out.Down))
+	if !out.AllUp {
+		span.SetStatus(codes.Error, out.Summary)
 	}
 	return nil, out, nil
 }
@@ -85,8 +95,16 @@ func main() {
 	}, Status)
 	registerBackupTools(server) // core_backup, core_restore (backup.go)
 
+	shutdown, err := initTracing(context.Background())
+	if err != nil {
+		log.Fatal(err)
+	}
+	server.AddReceivingMiddleware(traceMCP)
+
 	if *addr == "" {
-		if err := server.Run(context.Background(), &mcp.StdioTransport{}); err != nil {
+		err := server.Run(context.Background(), &mcp.StdioTransport{})
+		shutdown(context.Background())
+		if err != nil {
 			log.Fatal(err)
 		}
 		return

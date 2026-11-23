@@ -1,6 +1,6 @@
 package main
 
-// Бэкап = папка ядра (compose-файлы, конфиги NF, .env с IP, подсетями и PLMN) + база абонентов open5gs + паспорт (ID ядра, IP, число абонентов).
+// Бэкап = папка lab (docker-compose.yml с сетями, конфиги NF) + база абонентов open5gs + паспорт (ID ядра, число абонентов).
 
 import (
 	"context"
@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,21 +18,22 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const compose = "sa-deploy.yaml"
+const compose = "docker-compose.yml"
 
 var (
 	home, _   = os.UserHomeDir()
-	coreDir   = filepath.Join(home, "docker_open5gs")
+	coreDir   = filepath.Join(home, "niit-2571", "lab")
 	backupDir = filepath.Join(home, "core-backups")
 	nameRe    = regexp.MustCompile(`^core-backup-\d{8}-\d{6}\.tar\.gz$`)
-	hostIPRe  = regexp.MustCompile(`(?m)^DOCKER_HOST_IP=(.*)$`)
 )
+
+const dumpJS = `EJSON.stringify(Object.fromEntries(db.getCollectionNames().map(c => [c, db[c].find().toArray()])))`
+const loadJS = `const d = EJSON.parse(%s); for (const c in d) { db[c].drop(); if (d[c].length) db[c].insertMany(d[c]); }`
 
 // Manifest — паспорт бэкапа
 type Manifest struct {
 	CoreID      string `json:"core_id"`
 	Created     string `json:"created"`
-	HostIP      string `json:"host_ip"`
 	Subscribers int    `json:"subscribers"`
 }
 
@@ -49,7 +49,7 @@ func run(ctx context.Context, dir, name string, args ...string) (string, error) 
 }
 
 func mongosh(ctx context.Context, js string) (string, error) {
-	return run(ctx, "", "docker", "exec", "mongo", "mongosh", "open5gs", "--quiet", "--eval", js)
+	return run(ctx, "", "docker", "exec", "mongodb", "mongosh", "open5gs", "--quiet", "--eval", js)
 }
 
 // Количество абонентов в бд
@@ -63,7 +63,7 @@ func countSubscribers(ctx context.Context) (int, error) {
 	return n, err
 }
 
-// coreID читает ID ядра из ~/docker_open5gs/.core-id, create=true — создать, если его нет.
+// coreID читает ID ядра из lab/.core-id, create=true — создать, если его нет.
 func coreID(create bool) (string, error) {
 	path := filepath.Join(coreDir, ".core-id")
 	if b, err := os.ReadFile(path); err == nil || !create {
@@ -74,17 +74,6 @@ func coreID(create bool) (string, error) {
 	id := hex.EncodeToString(b)
 	return id, os.WriteFile(path, []byte(id+"\n"), 0644)
 }
-
-// hostIP — основной IP этого сервера.
-func hostIP() (string, error) {
-	c, err := net.Dial("udp", "1.1.1.1:80")
-	if err != nil {
-		return "", err
-	}
-	defer c.Close()
-	return c.LocalAddr().(*net.UDPAddr).IP.String(), nil
-}
-
 
 type NoArgs struct{}
 
@@ -100,11 +89,7 @@ func CoreBackup(ctx context.Context, _ *mcp.CallToolRequest, _ NoArgs) (*mcp.Cal
 	if err != nil {
 		return nil, res, err
 	}
-	env, _ := os.ReadFile(filepath.Join(coreDir, ".env"))
 	m := Manifest{CoreID: id, Created: time.Now().Format(time.RFC3339)}
-	if s := hostIPRe.FindSubmatch(env); s != nil {
-		m.HostIP = string(s[1])
-	}
 	if m.Subscribers, err = countSubscribers(ctx); err != nil {
 		return nil, res, fmt.Errorf("MongoDB не отвечает: %v", err)
 	}
@@ -113,18 +98,17 @@ func CoreBackup(ctx context.Context, _ *mcp.CallToolRequest, _ NoArgs) (*mcp.Cal
 	defer os.RemoveAll(tmp)
 
 	// 1. конфиги, сценарии запуска, сетевые настройки
-	if _, err := run(ctx, "", "tar", "-C", coreDir, "--exclude=./.git", "--exclude=./log",
-		"-czf", filepath.Join(tmp, "config.tar.gz"), "."); err != nil {
+	if _, err := run(ctx, "", "tar", "-C", coreDir, "-czf", filepath.Join(tmp, "config.tar.gz"), "."); err != nil {
 		return nil, res, err
 	}
 	// 2. база абонентов
-	f, _ := os.Create(filepath.Join(tmp, "db.archive.gz"))
-	dump := exec.CommandContext(ctx, "docker", "exec", "mongo", "mongodump", "--db", "open5gs", "--archive", "--gzip")
+	f, _ := os.Create(filepath.Join(tmp, "db.json"))
+	dump := exec.CommandContext(ctx, "docker", "exec", "mongodb", "mongosh", "open5gs", "--quiet", "--eval", dumpJS)
 	dump.Stdout = f
 	err = dump.Run()
 	f.Close()
 	if err != nil {
-		return nil, res, fmt.Errorf("mongodump: %v", err)
+		return nil, res, fmt.Errorf("выгрузка базы: %v", err)
 	}
 	// 3. паспорт
 	b, _ := json.MarshalIndent(m, "", "  ")
@@ -137,7 +121,7 @@ func CoreBackup(ctx context.Context, _ *mcp.CallToolRequest, _ NoArgs) (*mcp.Cal
 		return nil, res, err
 	}
 	res.Backup = m
-	res.Summary = fmt.Sprintf("Бэкап создан: %s, IP %s, абонентов %d", res.File, m.HostIP, m.Subscribers)
+	res.Summary = fmt.Sprintf("Бэкап создан: %s, абонентов %d", res.File, m.Subscribers)
 	return nil, res, nil
 }
 
@@ -149,7 +133,6 @@ type RestoreOut struct {
 	Summary     string      `json:"summary"`
 	OK          bool        `json:"ok"`
 	File        string      `json:"file"`
-	HostIP      string      `json:"host_ip"`
 	Subscribers int         `json:"subscribers"`
 	Components  []Component `json:"components"`
 }
@@ -174,7 +157,7 @@ func CoreRestore(ctx context.Context, _ *mcp.CallToolRequest, in RestoreIn) (*mc
 	if _, err := run(ctx, "", "tar", "-xzf", filepath.Join(backupDir, res.File), "-C", tmp); err != nil {
 		return nil, res, fmt.Errorf("отказ: файл повреждён (%v)", err)
 	}
-	// 2. это бэкап ядра и от этого ли ядра (гр.сл.)
+	// 2. это бэкап ядра и от этого ли ядра
 	var m Manifest
 	b, err := os.ReadFile(filepath.Join(tmp, "manifest.json"))
 	if err != nil || json.Unmarshal(b, &m) != nil || m.CoreID == "" {
@@ -191,20 +174,14 @@ func CoreRestore(ctx context.Context, _ *mcp.CallToolRequest, in RestoreIn) (*mc
 			return nil, res, err
 		}
 	}
-	// 4. конфиги и сценарии запуска; в .env — IP этого сервера
+	// 4. конфиги, сценарии запуска и сети
 	os.MkdirAll(coreDir, 0755)
 	if _, err := run(ctx, "", "tar", "-xzf", filepath.Join(tmp, "config.tar.gz"), "-C", coreDir); err != nil {
 		return nil, res, err
 	}
-	if res.HostIP, err = hostIP(); err != nil {
-		return nil, res, err
-	}
-	envPath := filepath.Join(coreDir, ".env")
-	env, _ := os.ReadFile(envPath)
-	os.WriteFile(envPath, hostIPRe.ReplaceAll(env, []byte("DOCKER_HOST_IP="+res.HostIP)), 0644)
 
-	// 5. база абонентов: сначала только mongo, ждём готовности, заливаем дамп
-	if _, err := run(ctx, coreDir, "docker", "compose", "-f", compose, "up", "-d", "mongo"); err != nil {
+	// 5. база абонентов: сначала только mongodb, ждём готовности, заливаем дамп
+	if _, err := run(ctx, coreDir, "docker", "compose", "-f", compose, "up", "-d", "mongodb"); err != nil {
 		return nil, res, err
 	}
 	for i := 0; ; i++ {
@@ -216,13 +193,15 @@ func CoreRestore(ctx context.Context, _ *mcp.CallToolRequest, in RestoreIn) (*mc
 		}
 		time.Sleep(2 * time.Second)
 	}
-	f, _ := os.Open(filepath.Join(tmp, "db.archive.gz"))
-	restore := exec.CommandContext(ctx, "docker", "exec", "-i", "mongo", "mongorestore", "--drop", "--archive", "--gzip")
-	restore.Stdin = f
-	out, err := restore.CombinedOutput()
-	f.Close()
+	data, err := os.ReadFile(filepath.Join(tmp, "db.json"))
 	if err != nil {
-		return nil, res, fmt.Errorf("mongorestore: %s", out)
+		return nil, res, err
+	}
+	q, _ := json.Marshal(strings.TrimSpace(string(data)))
+	load := exec.CommandContext(ctx, "docker", "exec", "-i", "mongodb", "mongosh", "open5gs", "--quiet")
+	load.Stdin = strings.NewReader(fmt.Sprintf(loadJS, q))
+	if out, err := load.CombinedOutput(); err != nil {
+		return nil, res, fmt.Errorf("загрузка базы: %s", out)
 	}
 
 	// 6. всё ядро
@@ -234,7 +213,7 @@ func CoreRestore(ctx context.Context, _ *mcp.CallToolRequest, in RestoreIn) (*mc
 	up := 0
 	for i := 0; i < 12; i++ {
 		time.Sleep(5 * time.Second)
-		if res.Components, err = checkDocker(); err != nil {
+		if res.Components, err = checkDocker(ctx); err != nil {
 			return nil, res, err
 		}
 		up = 0
@@ -249,21 +228,21 @@ func CoreRestore(ctx context.Context, _ *mcp.CallToolRequest, in RestoreIn) (*mc
 	}
 	res.Subscribers, _ = countSubscribers(ctx)
 	res.OK = up == len(res.Components) && res.Subscribers == m.Subscribers
-	res.Summary = fmt.Sprintf("Restore из %s: контейнеры %d/%d up, абонентов %d (в бэкапе %d), IP %s",
-		res.File, up, len(res.Components), res.Subscribers, m.Subscribers, res.HostIP)
+	res.Summary = fmt.Sprintf("Restore из %s: контейнеры %d/%d up, абонентов %d (в бэкапе %d)",
+		res.File, up, len(res.Components), res.Subscribers, m.Subscribers)
 	return nil, res, nil
 }
 
 func registerBackupTools(s *mcp.Server) {
 	mcp.AddTool(s, &mcp.Tool{
 		Name: "core_backup",
-		Description: "Делает бэкап ядра Open5GS: конфиги и сценарии запуска (yaml), сетевые настройки (.env: IP, подсети, PLMN) " +
+		Description: "Делает бэкап ядра Open5GS: конфиги и сценарии запуска (docker-compose.yml с сетями, конфиги NF) " +
 			"и базу абонентов. Ядро не останавливает. Возвращает имя файла.",
 	}, CoreBackup)
 	mcp.AddTool(s, &mcp.Tool{
 		Name: "core_restore",
 		Description: "Восстанавливает ядро Open5GS из бэкапа на этом сервере: проверяет файл, заменяет конфиги, " +
-			"прописывает IP сервера, заливает базу абонентов, запускает ядро и проверяет его. " +
+			"заливает базу абонентов, запускает ядро и проверяет его. " +
 			"Останавливает и заменяет текущее ядро — перед вызовом обязательно спроси подтверждение пользователя.",
 	}, CoreRestore)
 }

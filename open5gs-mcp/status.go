@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os/exec"
 	"strings"
@@ -13,14 +14,16 @@ type Component struct {
 	Detail string `json:"detail"`
 }
 
-// Хардкод: 11 NF ядра Open5GS.
-var nfs = []string{"nrf", "scp", "amf", "smf", "upf", "ausf", "udm", "udr", "pcf", "nssf", "bsf"}
+// Хардкод: 11 NF ядра (10 из Open5GS + eUPF).
+var nfs = []string{"nrf", "scp", "amf", "smf", "eupf", "ausf", "udm", "udr", "pcf", "nssf", "bsf"}
 
-// Хардкод: имена контейнеров в docker_open5gs
-var containers = []string{"mongo", "nrf", "scp", "amf", "smf", "upf", "ausf", "udm", "udr", "pcf", "nssf", "bsf"}
+// Хардкод: имена контейнеров ядра в lab/docker-compose.yml
+var containers = []string{"mongodb", "nrf", "scp", "amf", "smf", "eupf", "ausf", "udm", "udr", "pcf", "nssf", "bsf"}
 
-func checkDocker() ([]Component, error) {
-	out, err := exec.Command("docker", "ps", "-a", "--format", "{{.Names}}\t{{.State}}\t{{.Status}}").Output()
+func checkDocker(ctx context.Context) ([]Component, error) {
+	_, end := step(ctx, "docker ps")
+	out, err := exec.CommandContext(ctx, "docker", "ps", "-a", "--format", "{{.Names}}\t{{.State}}\t{{.Status}}").Output()
+	end(err)
 	if err != nil {
 		return nil, fmt.Errorf("docker ps не выполнился (docker запущен? пользователь в группе docker?): %w", err)
 	}
@@ -40,20 +43,25 @@ func checkDocker() ([]Component, error) {
 				c.State = "up"
 			}
 		}
+		component(ctx, c) // спан с результатом (tracing.go)
 		res = append(res, c)
 	}
 	return res, nil
 }
 
-func checkProcesses() ([]Component, error) {
+func checkProcesses(ctx context.Context) ([]Component, error) {
 	var res []Component
 	for _, nf := range nfs {
 		proc := "open5gs-" + nf + "d"
+		if nf == "eupf" {
+			proc = "eupf"
+		}
 		c := Component{Name: nf, State: "down", Detail: "процесс не найден"}
 		if out, err := exec.Command("pgrep", "-x", proc).Output(); err == nil {
 			c.State = "up"
 			c.Detail = "pid " + strings.Fields(string(out))[0]
 		}
+		component(ctx, c)
 		res = append(res, c)
 	}
 	return res, nil
