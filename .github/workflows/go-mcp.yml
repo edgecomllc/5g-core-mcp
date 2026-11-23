@@ -1,0 +1,53 @@
+name: Go MCP image
+
+on:
+  pull_request:
+    paths:
+      - 'open5gs-mcp/**'
+      - 'deploy/issue29/**'
+      - '.github/workflows/go-mcp.yml'
+  push:
+    tags: ['mcp-v*']
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Verify the Go MCP image
+        run: bash deploy/issue29/verify-image.sh "$GITHUB_SHA" niit2571-mcp:verify
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/mcp-v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify tag commit belongs to master
+        run: git merge-base --is-ancestor HEAD refs/remotes/origin/master
+      - name: Build, verify and publish Go MCP to GHCR
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          repository="ghcr.io/${GITHUB_REPOSITORY,,}-mcp"
+          revision="$(git rev-parse HEAD)"
+          image="$repository:$revision"
+          bash deploy/issue29/verify-image.sh "$revision" "$image"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$image" | tee "$RUNNER_TEMP/mcp-push.log"
+          digest="$(awk '$2 == "digest:" {print $3}' "$RUNNER_TEMP/mcp-push.log")"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'Commit: %s\n\nImage: %s@%s\n' "$revision" "$repository" "$digest" >> "$GITHUB_STEP_SUMMARY"

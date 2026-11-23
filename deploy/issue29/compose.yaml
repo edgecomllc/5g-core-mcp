@@ -1,0 +1,22 @@
+name: niit2571-mcp
+
+services:
+  mcp:
+    image: "${MCP_IMAGE:?set MCP_IMAGE}"
+    user: "65532:${MCP_PROBE_GID:?set MCP_PROBE_GID}"
+    env_file: /etc/niit2571-mcp/mcp.env
+    environment:
+      PROBE_SOCKET: /run/probe/probe.sock
+    ports:
+      - "127.0.0.1:${MCP_HOST_PORT:-18080}:8765"
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - type: bind
+        source: /var/lib/niit2571-mcp
+        target: /run/probe
+        read_only: true
+        bind:
+          create_host_path: false
