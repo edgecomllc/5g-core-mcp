@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -28,6 +29,13 @@ type Output struct {
 
 func Status(ctx context.Context, req *mcp.CallToolRequest, in Input) (*mcp.CallToolResult, Output, error) {
 	src := in.Source
+	socket := os.Getenv("PROBE_SOCKET")
+	if socket != "" {
+		if src != "" && src != "docker" {
+			return nil, Output{}, fmt.Errorf("с агентом хоста используется source=docker")
+		}
+		src = "docker"
+	}
 	if src == "" {
 		src = "processes"
 	}
@@ -37,7 +45,11 @@ func Status(ctx context.Context, req *mcp.CallToolRequest, in Input) (*mcp.CallT
 	case "processes":
 		comps, err = checkProcesses()
 	case "docker":
-		comps, err = checkDocker()
+		if socket == "" {
+			comps, err = checkDocker()
+		} else {
+			err = requestProbe(ctx, socket, http.MethodGet, "/v1/status", &comps)
+		}
 	default:
 		err = fmt.Errorf("неизвестный source %q: допустимо processes или docker", src)
 	}
@@ -76,14 +88,23 @@ func requireToken(token string, next http.Handler) http.Handler {
 
 func main() {
 	addr := flag.String("http", "", "адрес для HTTP, например 0.0.0.0:8765; без флага — stdio")
+	hostProbe := flag.String("host-probe", "", "запустить агент на Unix-сокете (на хосте)")
 	flag.Parse()
+
+	if *hostProbe != "" {
+		log.Fatal(serveHostProbe(*hostProbe))
+	}
 
 	server := mcp.NewServer(&mcp.Implementation{Name: "open5gs-mcp", Version: "v0.0.1"}, nil)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "open5gs_status",
 		Description: "Проверяет, какие компоненты ядра Open5GS работают (up) и какие нет (down). Только чтение.",
 	}, Status)
-	registerBackupTools(server) // core_backup, core_restore (backup.go)
+	if socket := os.Getenv("PROBE_SOCKET"); socket != "" {
+		registerProbeTool(server, socket)
+	} else {
+		registerBackupTools(server)
+	}
 
 	if *addr == "" {
 		if err := server.Run(context.Background(), &mcp.StdioTransport{}); err != nil {
@@ -97,7 +118,9 @@ func main() {
 		log.Fatal("задайте MCP_TOKEN: без токена HTTP-сервер не запускается")
 	}
 	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
-	http.Handle("/mcp", requireToken(token, handler))
+	mux := http.NewServeMux()
+	mux.Handle("/mcp", requireToken(token, handler))
 	log.Printf("open5gs-mcp: http://%s/mcp", *addr)
-	log.Fatal(http.ListenAndServe(*addr, nil))
+	httpServer := &http.Server{Addr: *addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	log.Fatal(httpServer.ListenAndServe())
 }

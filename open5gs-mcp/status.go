@@ -24,6 +24,10 @@ func checkDocker() ([]Component, error) {
 	if err != nil {
 		return nil, fmt.Errorf("docker ps не выполнился (docker запущен? пользователь в группе docker?): %w", err)
 	}
+	return dockerComponents(out, containers), nil
+}
+
+func dockerComponents(out []byte, names []string) []Component {
 	seen := map[string][2]string{}
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 		f := strings.Split(line, "\t")
@@ -32,7 +36,7 @@ func checkDocker() ([]Component, error) {
 		}
 	}
 	var res []Component
-	for _, name := range containers {
+	for _, name := range names {
 		c := Component{Name: name, State: "down", Detail: "not found"}
 		if s, ok := seen[name]; ok {
 			c.Detail = s[1]
@@ -42,7 +46,7 @@ func checkDocker() ([]Component, error) {
 		}
 		res = append(res, c)
 	}
-	return res, nil
+	return res
 }
 
 func checkProcesses() ([]Component, error) {
