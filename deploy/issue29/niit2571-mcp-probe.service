@@ -1,5 +1,5 @@
 [Unit]
-Description=NIIT 2571 Open5GS read-only diagnostics and UPF ICMP probe
+Description=NIIT 2571 Open5GS diagnostics, UPF probe, and subscriber database
 After=docker.service
 Requires=docker.service
 

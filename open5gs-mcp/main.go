@@ -95,13 +95,19 @@ func main() {
 		log.Fatal(serveHostProbe(*hostProbe))
 	}
 
-	server := mcp.NewServer(&mcp.Implementation{Name: "open5gs-mcp", Version: "v0.0.1"}, nil)
+	socket := os.Getenv("PROBE_SOCKET")
+	var opts *mcp.ServerOptions
+	if socket != "" {
+		opts = &mcp.ServerOptions{Instructions: subscriberInstructions}
+	}
+	server := mcp.NewServer(&mcp.Implementation{Name: "open5gs-mcp", Version: "v0.0.1"}, opts)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "open5gs_status",
 		Description: "Проверяет, какие компоненты ядра Open5GS работают (up) и какие нет (down). Только чтение.",
 	}, Status)
-	if socket := os.Getenv("PROBE_SOCKET"); socket != "" {
+	if socket != "" {
 		registerProbeTool(server, socket)
+		registerSubscriberTools(server, socket)
 	} else {
 		registerBackupTools(server)
 	}

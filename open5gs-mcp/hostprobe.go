@@ -214,8 +214,24 @@ func serveHostProbe(socket string) error {
 	}
 	mux.HandleFunc("GET /v1/status", wrap(func(ctx context.Context) (any, error) { return cfg.status(ctx) }))
 	mux.HandleFunc("POST /v1/ping", wrap(func(ctx context.Context) (any, error) { return cfg.ping(ctx) }))
+	mux.HandleFunc("POST /v1/subscribers", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.RawQuery != "" {
+			http.Error(w, "request parameters are not accepted", http.StatusBadRequest)
+			return
+		}
+		select {
+		case active <- struct{}{}:
+			defer func() { <-active }()
+		default:
+			http.Error(w, "host probe busy; retry later", http.StatusTooManyRequests)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+		defer cancel()
+		cfg.subscriberHTTP(w, r.WithContext(ctx))
+	})
 	server := &http.Server{
-		Handler: mux, ReadHeaderTimeout: 3 * time.Second, WriteTimeout: 15 * time.Second,
+		Handler: mux, ReadHeaderTimeout: 3 * time.Second, WriteTimeout: 30 * time.Second,
 		IdleTimeout: 10 * time.Second, MaxHeaderBytes: 4096,
 	}
 	log.Printf("host probe: %s", socket)
@@ -223,6 +239,17 @@ func serveHostProbe(socket string) error {
 }
 
 func requestProbe(ctx context.Context, socket, method, path string, output any) error {
+	status, body, err := callProbe(ctx, socket, method, path, nil, 14*time.Second)
+	if err != nil {
+		return err
+	}
+	if status != http.StatusOK {
+		return fmt.Errorf("агент хоста вернул HTTP %d: %s", status, strings.TrimSpace(string(body)))
+	}
+	return json.Unmarshal(body, output)
+}
+
+func callProbe(ctx context.Context, socket, method, path string, body []byte, timeout time.Duration) (int, []byte, error) {
 	dialer := &net.Dialer{Timeout: 2 * time.Second}
 	transport := &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -230,22 +257,28 @@ func requestProbe(ctx context.Context, socket, method, path string, output any) 
 		},
 		DisableKeepAlives: true,
 	}
-	client := &http.Client{Transport: transport, Timeout: 14 * time.Second}
-	req, err := http.NewRequestWithContext(ctx, method, "http://host-probe"+path, nil)
+	client := &http.Client{Transport: transport, Timeout: timeout}
+	var reader io.Reader
+	if body != nil {
+		reader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, "http://host-probe"+path, reader)
 	if err != nil {
-		return err
+		return 0, nil, err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
 	}
 	response, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("соединение с агентом хоста: %w", err)
+		return 0, nil, fmt.Errorf("соединение с агентом хоста: %w", err)
 	}
 	defer response.Body.Close()
-	body := io.LimitReader(response.Body, 64<<10)
-	if response.StatusCode != http.StatusOK {
-		msg, _ := io.ReadAll(body)
-		return fmt.Errorf("агент хоста вернул HTTP %d: %s", response.StatusCode, strings.TrimSpace(string(msg)))
+	payload, err := io.ReadAll(io.LimitReader(response.Body, 64<<10))
+	if err != nil {
+		return 0, nil, fmt.Errorf("соединение с агентом хоста: %w", err)
 	}
-	return json.NewDecoder(body).Decode(output)
+	return response.StatusCode, payload, nil
 }
 
 func registerProbeTool(server *mcp.Server, socket string) {
