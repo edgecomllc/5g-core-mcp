@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"go.opentelemetry.io/otel/attribute"
@@ -30,6 +31,13 @@ type Output struct {
 
 func Status(ctx context.Context, req *mcp.CallToolRequest, in Input) (*mcp.CallToolResult, Output, error) {
 	src := in.Source
+	socket := os.Getenv("PROBE_SOCKET")
+	if socket != "" {
+		if src != "" && src != "docker" {
+			return nil, Output{}, fmt.Errorf("с агентом хоста используется source=docker")
+		}
+		src = "docker"
+	}
 	if src == "" {
 		src = "processes"
 	}
@@ -39,7 +47,11 @@ func Status(ctx context.Context, req *mcp.CallToolRequest, in Input) (*mcp.CallT
 	case "processes":
 		comps, err = checkProcesses(ctx)
 	case "docker":
-		comps, err = checkDocker(ctx)
+		if socket == "" {
+			comps, err = checkDocker(ctx)
+		} else {
+			err = requestProbe(ctx, socket, http.MethodGet, "/v1/status", &comps)
+		}
 	default:
 		err = fmt.Errorf("неизвестный source %q: допустимо processes или docker", src)
 	}
@@ -73,9 +85,9 @@ func Status(ctx context.Context, req *mcp.CallToolRequest, in Input) (*mcp.CallT
 }
 
 // requireToken пропускает только запросы с действующим токеном: Authorization: Bearer <токен> (tokens.go).
-func requireToken(next http.Handler) http.Handler {
+func requireToken(token string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		name, err := checkToken(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+		name, err := checkToken(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "), token)
 		if err != nil {
 			log.Printf("отказ %s: %v", r.RemoteAddr, err)
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -98,14 +110,29 @@ func main() {
 	}
 
 	addr := flag.String("http", "", "адрес для HTTP, например 0.0.0.0:8765; без флага — stdio")
+	hostProbe := flag.String("host-probe", "", "запустить агент на Unix-сокете (на хосте)")
 	flag.Parse()
 
-	server := mcp.NewServer(&mcp.Implementation{Name: "open5gs-mcp", Version: "v0.0.1"}, nil)
+	if *hostProbe != "" {
+		log.Fatal(serveHostProbe(*hostProbe))
+	}
+
+	socket := os.Getenv("PROBE_SOCKET")
+	var opts *mcp.ServerOptions
+	if socket != "" {
+		opts = &mcp.ServerOptions{Instructions: subscriberInstructions}
+	}
+	server := mcp.NewServer(&mcp.Implementation{Name: "open5gs-mcp", Version: "v0.0.1"}, opts)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "open5gs_status",
 		Description: "Проверяет, какие компоненты ядра Open5GS работают (up) и какие нет (down). Только чтение.",
 	}, Status)
-	registerBackupTools(server) // core_backup, core_restore (backup.go)
+	if socket != "" {
+		registerProbeTool(server, socket)
+		registerSubscriberTools(server, socket)
+	} else {
+		registerBackupTools(server)
+	}
 
 	shutdown, err := initTracing(context.Background()) // tracing.go
 	if err != nil {
@@ -123,7 +150,9 @@ func main() {
 	}
 
 	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
-	http.Handle("/mcp", requireToken(handler))
+	mux := http.NewServeMux()
+	mux.Handle("/mcp", requireToken(os.Getenv("MCP_TOKEN"), handler))
 	log.Printf("open5gs-mcp: http://%s/mcp", *addr)
-	log.Fatal(http.ListenAndServe(*addr, nil))
+	httpServer := &http.Server{Addr: *addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	log.Fatal(httpServer.ListenAndServe())
 }

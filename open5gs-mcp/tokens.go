@@ -71,9 +71,9 @@ func (t Token) status(now time.Time) string {
 }
 
 // checkToken проверяет токен из заголовка Authorization. Возвращает имя владельца или причину отказа
-func checkToken(presented string) (string, error) {
-	if env := os.Getenv("MCP_TOKEN"); env != "" && subtle.ConstantTimeCompare([]byte(presented), []byte(env)) == 1 {
-		return "MCP_TOKEN", nil // запасной токен из окружения
+func checkToken(presented, fallback string) (string, error) {
+	if fallback != "" && subtle.ConstantTimeCompare([]byte(presented), []byte(fallback)) == 1 {
+		return "MCP_TOKEN", nil // запасной токен (из MCP_TOKEN при запуске)
 	}
 	ts, err := loadTokens() // файл читается на каждый запрос — отзыв действует сразу, без перезапуска
 	if err != nil {

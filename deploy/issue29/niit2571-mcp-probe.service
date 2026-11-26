@@ -1,0 +1,23 @@
+[Unit]
+Description=NIIT 2571 Open5GS diagnostics, UPF probe, and subscriber database
+After=docker.service
+Requires=docker.service
+
+[Service]
+User=root
+Group=niit-mcp
+Environment=DOCKER_HOST=unix:///var/run/docker.sock
+EnvironmentFile=/etc/niit2571-mcp/probe.env
+ExecStartPre=/usr/bin/rm -f /var/lib/niit2571-mcp/probe.sock
+ExecStart=/usr/local/sbin/niit2571-mcp-probe -host-probe /var/lib/niit2571-mcp/probe.sock
+StateDirectory=niit2571-mcp
+StateDirectoryMode=0750
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
