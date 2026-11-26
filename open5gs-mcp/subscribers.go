@@ -23,6 +23,8 @@ import (
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const subscriberInstructions = "Checks the Open5GS lab and manages its subscribers. A subscriber is identified by its IMSI. " +
@@ -242,7 +244,9 @@ func mongoshArgs(containerID string, env []string) ([]string, error) {
 	return append(args, containerID, "mongosh", "open5gs", "--quiet", "--norc", "--eval", subscriberJS), nil
 }
 
-func (c probeConfig) mongodbID(ctx context.Context) (string, error) {
+func (c probeConfig) mongodbID(ctx context.Context) (id string, err error) {
+	_, end := step(ctx, "docker ps")
+	defer func() { end(err) }()
 	out, err := exec.CommandContext(ctx, "/usr/bin/docker", "ps",
 		"--filter", "label=com.docker.compose.project="+c.project,
 		"--filter", "label=com.docker.compose.service=mongodb",
@@ -253,11 +257,13 @@ func (c probeConfig) mongodbID(ctx context.Context) (string, error) {
 		if detail == "" {
 			detail = err.Error()
 		}
-		return "", errors.New(detail)
+		err = errors.New(detail)
+		return "", err
 	}
 	ids := strings.Fields(string(out))
 	if len(ids) != 1 {
-		return "", errors.New("expected one running MongoDB container")
+		err = errors.New("expected one running MongoDB container")
+		return "", err
 	}
 	return ids[0], nil
 }
@@ -324,7 +330,9 @@ func (c probeConfig) applySubscriber(ctx context.Context, call subscriberCall) (
 	if err != nil {
 		return nil, reject(http.StatusBadGateway, "Database error: "+err.Error())
 	}
-	payload, err := runMongosh(ctx, id, call.environ())
+	sctx, end := step(ctx, "mongosh "+call.Op)
+	payload, err := runMongosh(sctx, id, call.environ())
+	end(spanErr(err))
 	if err != nil {
 		return nil, err
 	}
@@ -362,7 +370,7 @@ func (c probeConfig) subscriberHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid subscriber request", http.StatusBadRequest)
 		return
 	}
-	doc, err := c.applySubscriber(r.Context(), call)
+	doc, err := c.applySubscriber(extractTrace(r.Context(), r.Header), call)
 	if err != nil {
 		status := http.StatusBadGateway
 		var toolErr *subscriberError
@@ -523,28 +531,65 @@ func registerSubscriberTools(server *mcp.Server, socket string) {
 	})
 }
 
-func postSubscriber(ctx context.Context, socket string, call subscriberCall) (map[string]any, error) {
-	if err := validateSubscriber(&call); err != nil {
+func postSubscriber(ctx context.Context, socket string, call subscriberCall) (doc map[string]any, err error) {
+	if err = validateSubscriber(&call); err != nil {
 		return nil, err
 	}
+	attrs := []attribute.KeyValue{attribute.String("subscriber.op", call.Op)}
+	if call.Status != nil {
+		attrs = append(attrs, attribute.Int("subscriber.status", *call.Status))
+	}
+	if call.ODB != nil {
+		attrs = append(attrs, attribute.Int("subscriber.odb", *call.ODB))
+	}
+	trace.SpanFromContext(ctx).SetAttributes(attrs...)
+
 	body, err := json.Marshal(call)
 	if err != nil {
 		return nil, err
 	}
+	ctx, end := step(ctx, "host probe")
+	defer func() { end(spanErr(err)) }()
 	status, payload, err := callProbe(ctx, socket, http.MethodPost, "/v1/subscribers", body, 28*time.Second)
 	if err != nil {
-		return nil, fmt.Errorf("Database error: %w", err)
+		err = fmt.Errorf("Database error: %w", err)
+		return nil, err
 	}
 	if status != http.StatusOK {
 		msg := strings.TrimSpace(string(payload))
 		if msg == "" {
 			msg = fmt.Sprintf("Database error: HTTP %d", status)
 		}
-		return nil, errors.New(msg)
+		err = errors.New(msg)
+		return nil, err
 	}
-	var doc map[string]any
-	if err := json.Unmarshal(payload, &doc); err != nil {
-		return nil, errors.New("Database error: invalid subscriber response")
+	if err = json.Unmarshal(payload, &doc); err != nil {
+		err = errors.New("Database error: invalid subscriber response")
+		return nil, err
 	}
 	return doc, nil
+}
+
+// spanErr — текст для спана. Сообщения «нет абонента» и «уже есть» содержат IMSI, его в трассу не пишем.
+func spanErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	var toolErr *subscriberError
+	if errors.As(err, &toolErr) {
+		switch toolErr.status {
+		case http.StatusNotFound:
+			return errors.New("subscriber not found")
+		case http.StatusConflict:
+			return errors.New("subscriber already exists")
+		}
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "No subscriber with IMSI ") {
+		return errors.New("subscriber not found")
+	}
+	if strings.Contains(msg, "already exists") {
+		return errors.New("subscriber already exists")
+	}
+	return err
 }

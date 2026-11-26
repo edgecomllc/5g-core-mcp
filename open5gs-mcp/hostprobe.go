@@ -174,6 +174,11 @@ func serveHostProbe(socket string) error {
 	if !filepath.IsAbs(socket) {
 		return errors.New("путь сокета должен быть абсолютным")
 	}
+	shutdown, err := initTracing(context.Background())
+	if err != nil {
+		return err
+	}
+	defer shutdown(context.Background())
 	listener, err := net.Listen("unix", socket)
 	if err != nil {
 		return err
@@ -269,6 +274,7 @@ func callProbe(ctx context.Context, socket, method, path string, body []byte, ti
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	injectTrace(ctx, req.Header)
 	response, err := client.Do(req)
 	if err != nil {
 		return 0, nil, fmt.Errorf("соединение с агентом хоста: %w", err)

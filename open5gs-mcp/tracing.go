@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"net/http"
 	"os"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -74,6 +75,16 @@ func traceMCP(next mcp.MethodHandler) mcp.MethodHandler {
 		}
 		return res, err
 	}
+}
+
+// injectTrace пишет traceparent текущего спана в исходящий запрос к агенту хоста.
+func injectTrace(ctx context.Context, h http.Header) {
+	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(h))
+}
+
+// extractTrace продолжает трассу вызывающего процесса, если запрос принёс traceparent.
+func extractTrace(ctx context.Context, h http.Header) context.Context {
+	return otel.GetTextMapPropagator().Extract(ctx, propagation.HeaderCarrier(h))
 }
 
 // step открывает вложенный спан для шага; end закрывает его и отмечает ошибку.
