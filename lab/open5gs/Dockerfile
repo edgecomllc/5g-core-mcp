@@ -63,7 +63,8 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=source --chmod=644 /src/docs/assets/webui/mongo-init.js /usr/local/share/open5gs/mongo-init.js
 COPY --from=source --chmod=755 /src/misc/db/open5gs-dbctl /usr/local/bin/open5gs-dbctl
-COPY mongodb.sh /mongodb.sh
+COPY --chmod=644 test-subscribers.js /usr/local/share/open5gs/test-subscribers.js
+COPY --chmod=755 mongodb.sh /mongodb.sh
 CMD ["/bin/bash", "/mongodb.sh"]
 
 FROM base AS webui

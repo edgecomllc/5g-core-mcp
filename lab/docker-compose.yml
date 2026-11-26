@@ -61,13 +61,13 @@ services:
     image: 5g/mongodb:8.0.34
     container_name: mongodb
     init: true
-    # The database and its log live in memory, so every start has no subscribers.
+    # The database and its log live in memory. Each start loads the test subscribers.
     tmpfs:
       - /var/lib/mongodb
       - /var/log/mongodb
     healthcheck:
-      # Healthy once the WebUI account is in. mongosh is slow to start, so check rarely after that.
-      test: ["CMD", "mongosh", "--quiet", "open5gs", "--eval", "quit(db.accounts.countDocuments() ? 0 : 1)"]
+      # Healthy once the WebUI account and the test subscribers are in.
+      test: ["CMD", "mongosh", "--quiet", "open5gs", "--eval", "quit(db.accounts.countDocuments() && db.subscribers.countDocuments() >= 20 ? 0 : 1)"]
       interval: 5m
       start_period: 60s
       start_interval: 1s

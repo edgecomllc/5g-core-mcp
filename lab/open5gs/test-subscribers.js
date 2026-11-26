@@ -1,4 +1,5 @@
-// Test subscribers with IMSIs 999700000000101 to 999700000000120. Run it through test-subscribers.sh.
+// Test subscribers with IMSIs 999700000000101 to 999700000000120.
+// mongodb.sh runs this on every database start. test-subscribers.sh runs it on demand.
 // All but 119 share the lab UE's K and OPc, so one nr-ue command can start a UE for each.
 
 const LAB_K = "465B5CE8B199B49FAA5F0A2EE238A6BC";

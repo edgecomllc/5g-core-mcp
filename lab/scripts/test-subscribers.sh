@@ -1,5 +1,5 @@
 #!/bin/bash
-# Adds the 20 test subscribers defined in test-subscribers.js, replacing earlier copies of them.
+# Adds the 20 test subscribers defined in open5gs/test-subscribers.js, replacing earlier copies of them.
 # "remove" deletes them. Other subscribers are left alone.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -13,4 +13,4 @@ case "$mode" in
     ;;
 esac
 
-docker compose exec -T -e MODE="$mode" mongodb mongosh --quiet open5gs /dev/stdin < scripts/test-subscribers.js
+docker compose exec -T -e MODE="$mode" mongodb mongosh --quiet open5gs /dev/stdin < open5gs/test-subscribers.js

@@ -72,7 +72,7 @@ scripts/test-subscribers.sh          # add them, replacing earlier copies
 scripts/test-subscribers.sh remove   # delete them
 ```
 
-It leaves other subscribers alone. Running it again resets the 20 to their defined state, for example after your code changed them. The profiles are defined in `scripts/test-subscribers.js`, which the script runs with `mongosh` in the `mongodb` container.
+It leaves other subscribers alone. Running it again resets the 20 to their defined state, for example after your code changed them. The profiles are defined in `open5gs/test-subscribers.js`, which the script runs with `mongosh` in the `mongodb` container.
 
 All but 119 have the lab UE's K and OPc, so one command starts a UE for each:
 
