@@ -28,7 +28,8 @@ import (
 )
 
 const subscriberInstructions = "Checks the Open5GS lab and manages its subscribers. A subscriber is identified by its IMSI. " +
-	"Changes apply from a UE's next registration. The database is empty after every restart of the mongodb container. " +
+	"Changes apply from a UE's next registration. Each start of the mongodb container loads test subscribers " +
+	"999700000000101 through 999700000000120; any other subscriber is gone after that restart. " +
 	"The lab's default UE (ueransim/ue.yaml) has IMSI 999700000000001, " +
 	"K 465B5CE8B199B49FAA5F0A2EE238A6BC and OPc E8ED289DEBA952E4283B54E88E6183CA."
 
@@ -121,6 +122,41 @@ if (op === "get") {
   };
   db.subscribers.insertOne(document);
   print(JSON.stringify(jsonable(document)));
+} else if (op === "list") {
+  // Page by IMSI. Open5GS indexes imsi, so each page is a short range read
+  // even when the collection holds hundreds of thousands of subscribers.
+  // One extra document tells us whether another page exists; it is not returned.
+  const limit = Number(env("LIMIT"));
+  if (!Number.isInteger(limit) || limit < 1 || limit > 100) fail(1, "invalid limit");
+  const after = env("AFTER");
+  const query = {};
+  if (after !== undefined) query.imsi = { $gt: after };
+  const total = db.subscribers.countDocuments();
+  const rows = db.subscribers.find(
+    query,
+    { imsi: 1, subscriber_status: 1, operator_determined_barring: 1, msisdn: 1, slice: 1 }
+  ).sort({ imsi: 1 }).limit(limit + 1).toArray();
+  let next = null;
+  if (rows.length > limit) {
+    rows.length = limit;
+    next = rows[rows.length - 1].imsi;
+  }
+  const subscribers = rows.map((doc) => {
+    const sessions = [];
+    for (const sl of doc.slice || []) {
+      for (const sess of sl.session || []) {
+        if (sess && sess.name) sessions.push(sess.name);
+      }
+    }
+    return {
+      imsi: doc.imsi,
+      subscriber_status: doc.subscriber_status,
+      operator_determined_barring: doc.operator_determined_barring,
+      msisdn: doc.msisdn || [],
+      sessions: sessions,
+    };
+  });
+  print(JSON.stringify({ total: total, subscribers: subscribers, next: next }));
 } else {
   fail(1, "unknown subscriber operation");
 }
@@ -155,20 +191,42 @@ type subscriberCall struct {
 	SD     *string `json:"sd,omitempty"`
 	Status *int    `json:"subscriber_status,omitempty"`
 	ODB    *int    `json:"operator_determined_barring,omitempty"`
+	After  *string `json:"after,omitempty"`
+	Limit  *int    `json:"limit,omitempty"`
 }
+
+const (
+	listSubscribersDefaultLimit = 100
+	listSubscribersMaxLimit     = 100
+)
 
 func validateSubscriber(call *subscriberCall) error {
 	switch call.Op {
-	case "add", "get", "set_status", "delete":
+	case "add", "get", "set_status", "delete", "list":
 	default:
 		return reject(http.StatusBadRequest, "unknown subscriber operation")
+	}
+	if call.Op == "list" {
+		if call.IMSI != "" || call.K != "" || call.OPC != "" || call.DNN != "" || call.SST != nil || call.SD != nil || call.Status != nil || call.ODB != nil {
+			return reject(http.StatusBadRequest, "unexpected subscriber fields")
+		}
+		if call.After != nil && !imsiPattern.MatchString(*call.After) {
+			return reject(http.StatusBadRequest, "invalid IMSI")
+		}
+		if call.Limit == nil {
+			limit := listSubscribersDefaultLimit
+			call.Limit = &limit
+		} else if *call.Limit < 1 || *call.Limit > listSubscribersMaxLimit {
+			return reject(http.StatusBadRequest, "invalid limit")
+		}
+		return nil
 	}
 	if !imsiPattern.MatchString(call.IMSI) {
 		return reject(http.StatusBadRequest, "invalid IMSI")
 	}
 	switch call.Op {
 	case "add":
-		if call.Status != nil || call.ODB != nil {
+		if call.Status != nil || call.ODB != nil || call.After != nil || call.Limit != nil {
 			return reject(http.StatusBadRequest, "unexpected subscriber fields")
 		}
 		if !hex32Pattern.MatchString(call.K) || !hex32Pattern.MatchString(call.OPC) {
@@ -187,7 +245,7 @@ func validateSubscriber(call *subscriberCall) error {
 			return reject(http.StatusBadRequest, "invalid SD")
 		}
 	case "set_status":
-		if call.K != "" || call.OPC != "" || call.DNN != "" || call.SST != nil || call.SD != nil {
+		if call.K != "" || call.OPC != "" || call.DNN != "" || call.SST != nil || call.SD != nil || call.After != nil || call.Limit != nil {
 			return reject(http.StatusBadRequest, "unexpected subscriber fields")
 		}
 		if call.Status == nil || (*call.Status != 0 && *call.Status != 1) {
@@ -200,7 +258,7 @@ func validateSubscriber(call *subscriberCall) error {
 			return reject(http.StatusBadRequest, "invalid operator_determined_barring")
 		}
 	default:
-		if call.K != "" || call.OPC != "" || call.DNN != "" || call.SST != nil || call.SD != nil || call.Status != nil || call.ODB != nil {
+		if call.K != "" || call.OPC != "" || call.DNN != "" || call.SST != nil || call.SD != nil || call.Status != nil || call.ODB != nil || call.After != nil || call.Limit != nil {
 			return reject(http.StatusBadRequest, "unexpected subscriber fields")
 		}
 	}
@@ -208,7 +266,10 @@ func validateSubscriber(call *subscriberCall) error {
 }
 
 func (call subscriberCall) environ() []string {
-	env := []string{envB64("OP", call.Op), envB64("IMSI", call.IMSI)}
+	env := []string{envB64("OP", call.Op)}
+	if call.Op != "list" {
+		env = append(env, envB64("IMSI", call.IMSI))
+	}
 	switch call.Op {
 	case "add":
 		env = append(env,
@@ -222,6 +283,11 @@ func (call subscriberCall) environ() []string {
 		}
 	case "set_status":
 		env = append(env, envB64("STATUS", strconv.Itoa(*call.Status)), envB64("ODB", strconv.Itoa(*call.ODB)))
+	case "list":
+		env = append(env, envB64("LIMIT", strconv.Itoa(*call.Limit)))
+		if call.After != nil {
+			env = append(env, envB64("AFTER", *call.After))
+		}
 	}
 	return env
 }
@@ -444,6 +510,81 @@ type imsiIn struct {
 	IMSI string `json:"imsi"`
 }
 
+type subscriberSummary struct {
+	IMSI     string   `json:"imsi"`
+	Status   int      `json:"subscriber_status"`
+	ODB      int      `json:"operator_determined_barring"`
+	MSISDN   []string `json:"msisdn"`
+	Sessions []string `json:"sessions"`
+}
+
+type listSubscribersIn struct {
+	Limit *int    `json:"limit,omitempty"`
+	After *string `json:"after,omitempty"`
+}
+
+type listSubscribersOut struct {
+	Total       int                 `json:"total"`
+	Subscribers []subscriberSummary `json:"subscribers"`
+	Next        *string             `json:"next"`
+}
+
+func listSubscribersOutputSchema() *jsonschema.Schema {
+	row := &jsonschema.Schema{
+		Type: "object",
+		Required: []string{
+			"imsi", "subscriber_status", "operator_determined_barring", "msisdn", "sessions",
+		},
+		Properties: map[string]*jsonschema.Schema{
+			"imsi":                        imsiProperty(),
+			"subscriber_status":           {Type: "integer"},
+			"operator_determined_barring": {Type: "integer"},
+			"msisdn":                      {Type: "array", Items: &jsonschema.Schema{Type: "string"}},
+			"sessions":                    {Type: "array", Items: &jsonschema.Schema{Type: "string"}},
+		},
+		AdditionalProperties: noExtraProperties(),
+	}
+	return &jsonschema.Schema{
+		Type:     "object",
+		Required: []string{"total", "subscribers", "next"},
+		Properties: map[string]*jsonschema.Schema{
+			"total":       {Type: "integer"},
+			"subscribers": {Type: "array", Items: row},
+			"next": {
+				Description: "IMSI of the last subscriber in this page. Pass it as after to read the next page. Null on the last page.",
+				AnyOf: []*jsonschema.Schema{
+					imsiProperty(),
+					{Type: "null"},
+				},
+			},
+		},
+		AdditionalProperties: noExtraProperties(),
+	}
+}
+
+func listSubscribers(ctx context.Context, socket string, in listSubscribersIn) (listSubscribersOut, error) {
+	doc, err := postSubscriber(ctx, socket, subscriberCall{Op: "list", Limit: in.Limit, After: in.After})
+	if err != nil {
+		return listSubscribersOut{}, err
+	}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		return listSubscribersOut{}, errors.New("Database error: invalid subscriber response")
+	}
+	var out listSubscribersOut
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return listSubscribersOut{}, errors.New("Database error: invalid subscriber response")
+	}
+	if out.Subscribers == nil {
+		out.Subscribers = []subscriberSummary{}
+	}
+	trace.SpanFromContext(ctx).SetAttributes(
+		attribute.Int("subscribers.total", out.Total),
+		attribute.Int("subscribers.page", len(out.Subscribers)),
+	)
+	return out, nil
+}
+
 func registerSubscriberTools(server *mcp.Server, socket string) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "add_subscriber",
@@ -476,6 +617,32 @@ func registerSubscriberTools(server *mcp.Server, socket string) {
 		call := subscriberCall{Op: "add", IMSI: in.IMSI, K: in.K, OPC: in.OPC, DNN: in.DNN, SST: in.SST, SD: in.SD}
 		doc, err := postSubscriber(ctx, socket, call)
 		return nil, doc, err
+	})
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name: "list_subscribers",
+		Description: "List subscribers in IMSI order, one page at a time. Each entry has its IMSI, subscriber status, " +
+			"operator-determined barring, MSISDNs and session names. Keys are omitted; use get_subscriber for one full record.\n\n" +
+			"limit defaults to 100 and cannot exceed 100. The reply's next is the cursor: pass it as after to read the following page. " +
+			"next is null on the last page. total is the size of the whole collection.",
+		Annotations: closedWorld(true, false, false),
+		InputSchema: objectSchema(nil, map[string]*jsonschema.Schema{
+			"limit": {
+				Type: "integer", Minimum: jsonschema.Ptr(1.0), Maximum: jsonschema.Ptr(100.0),
+				Default: json.RawMessage(`100`), Description: "Page size, from 1 to 100",
+			},
+			"after": {
+				Description: "Return subscribers whose IMSI is greater than this cursor. Omit it for the first page.",
+				AnyOf: []*jsonschema.Schema{
+					imsiProperty(),
+					{Type: "null"},
+				},
+			},
+		}),
+		OutputSchema: listSubscribersOutputSchema(),
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in listSubscribersIn) (*mcp.CallToolResult, listSubscribersOut, error) {
+		out, err := listSubscribers(ctx, socket, in)
+		return nil, out, err
 	})
 
 	mcp.AddTool(server, &mcp.Tool{
