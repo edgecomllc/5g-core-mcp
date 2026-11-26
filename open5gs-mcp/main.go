@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/subtle"
 	"flag"
 	"fmt"
 	"log"
@@ -73,18 +72,31 @@ func Status(ctx context.Context, req *mcp.CallToolRequest, in Input) (*mcp.CallT
 	return nil, out, nil
 }
 
-func requireToken(token string, next http.Handler) http.Handler {
-	want := []byte("Bearer " + token)
+// requireToken пропускает только запросы с действующим токеном: Authorization: Bearer <токен> (tokens.go).
+func requireToken(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), want) != 1 {
+		name, err := checkToken(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+		if err != nil {
+			log.Printf("отказ %s: %v", r.RemoteAddr, err)
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
+		}
+		if r.Header.Get("Mcp-Session-Id") == "" { // первый запрос сессии — пишем в лог, кто подключился
+			log.Printf("подключение: %s с %s", name, r.RemoteAddr)
 		}
 		next.ServeHTTP(w, r)
 	})
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "token" { // управление токенами: open5gs-mcp token ...
+		if err := tokenCmd(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	addr := flag.String("http", "", "адрес для HTTP, например 0.0.0.0:8765; без флага — stdio")
 	flag.Parse()
 
@@ -95,7 +107,7 @@ func main() {
 	}, Status)
 	registerBackupTools(server) // core_backup, core_restore (backup.go)
 
-	shutdown, err := initTracing(context.Background())
+	shutdown, err := initTracing(context.Background()) // tracing.go
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -110,12 +122,8 @@ func main() {
 		return
 	}
 
-	token := os.Getenv("MCP_TOKEN")
-	if token == "" {
-		log.Fatal("задайте MCP_TOKEN: без токена HTTP-сервер не запускается")
-	}
 	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
-	http.Handle("/mcp", requireToken(token, handler))
+	http.Handle("/mcp", requireToken(handler))
 	log.Printf("open5gs-mcp: http://%s/mcp", *addr)
 	log.Fatal(http.ListenAndServe(*addr, nil))
 }
