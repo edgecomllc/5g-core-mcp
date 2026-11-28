@@ -133,7 +133,7 @@ func main() {
 	} else {
 		registerBackupTools(server)
 	}
-
+	registerLogTools(server, socket)                   // nf_logs (logs.go): на хосте сам, в контейнере через агента
 	shutdown, err := initTracing(context.Background()) // tracing.go
 	if err != nil {
 		log.Fatal(err)
