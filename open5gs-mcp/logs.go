@@ -57,9 +57,13 @@ var levelParam = map[string]int{"info": 1, "warning": 2, "error": 3}
 type LogsIn struct {
 	NFs     []string `json:"nfs,omitempty" jsonschema:"signalling NFs: amf, smf, ausf, udm, udr, pcf, nssf, bsf, nrf, scp; default amf, smf, ausf"`
 	IMSI    string   `json:"imsi,omitempty" jsonschema:"15-digit IMSI: keep only lines about this subscriber (imsi-... or its null-scheme SUCI)"`
-	Minutes int      `json:"minutes,omitempty" jsonschema:"how many minutes back to read, 1..10080, default 60"`
+	Minutes int      `json:"minutes,omitempty" jsonschema:"how many minutes back to read, 1..10080, default 60; ignored when from or to is set"`
+	From    string   `json:"from,omitempty" jsonschema:"start of the period, RFC 3339, e.g. 2026-11-28T14:50:00Z; default one hour before to; at most 7 days ago"`
+	To      string   `json:"to,omitempty" jsonschema:"end of the period, RFC 3339; default now"`
 	Level   string   `json:"level,omitempty" jsonschema:"minimum level: info (default), warning or error"`
 	Limit   int      `json:"limit,omitempty" jsonschema:"max lines to return, 1..100, default 50; the most recent are kept"`
+
+	from, to time.Time // разобранные From и To; нулевые, если период задан через minutes
 }
 
 type LogLine struct {
@@ -76,6 +80,39 @@ type LogsOut struct {
 	Matched   int       `json:"matched"`
 	Truncated bool      `json:"truncated"`
 	Errors    []string  `json:"errors,omitempty"`
+}
+
+// parsePeriod разбирает границы периода. docker logs хранит не больше недели,
+// поэтому начало не может быть раньше, чем logsMaxMinutes назад.
+func parsePeriod(fromS, toS string) (from, to time.Time, err error) {
+	now := time.Now()
+	to = now
+	if toS != "" {
+		if to, err = time.Parse(time.RFC3339, toS); err != nil {
+			return from, to, errors.New("to: нужно время в формате RFC 3339, например 2026-11-28T15:30:00Z")
+		}
+	}
+	from = to.Add(-logsDefaultMinutes * time.Minute)
+	if fromS != "" {
+		if from, err = time.Parse(time.RFC3339, fromS); err != nil {
+			return from, to, errors.New("from: нужно время в формате RFC 3339, например 2026-11-28T14:50:00Z")
+		}
+	}
+	if !from.Before(to) {
+		return from, to, errors.New("from должно быть раньше to")
+	}
+	if oldest := now.Add(-logsMaxMinutes * time.Minute); from.Before(oldest){
+		from = oldest
+	}
+	if !from.Before(to) {
+		return from, to, errors.New("Период целиком старше 7 суток: логов за него нет")
+	}
+	return from, to, nil
+}
+
+// minutesSince — сколько минут назад начинается период: столько читает docker logs --since.
+func minutesSince(t time.Time) int {
+	return int(time.Since(t)/time.Minute) + 1
 }
 
 // validateLogs проверяет запрос и подставляет значения по умолчанию.
@@ -99,7 +136,13 @@ func validateLogs(in *LogsIn) error {
 	if in.IMSI != "" && !logIMSIPattern.MatchString(in.IMSI) {
 		return errors.New("IMSI должен состоять из 15 цифр")
 	}
-	if in.Minutes == 0 {
+	if in.From != "" || in.To != "" {
+		from, to, err := parsePeriod(in.From, in.To)
+		if err != nil {
+			return err
+		}
+		in.from, in.to, in.Minutes = from, to, minutesSince(from)
+	} else if in.Minutes == 0 {
 		in.Minutes = logsDefaultMinutes
 	} else if in.Minutes < 1 || in.Minutes > logsMaxMinutes {
 		return fmt.Errorf("minutes должно быть от 1 до %d", logsMaxMinutes)
@@ -185,6 +228,9 @@ func collectLogs(ctx context.Context, in LogsIn, fetch logFetcher) LogsOut {
 			if !ok || (match != nil && !match.MatchString(line.Message)) {
 				continue
 			}
+			if !in.from.IsZero() && (line.at.Before(in.from) || line.at.After(in.to)) {
+				continue
+			}
 			rank, known := levelRank[line.Level]
 			if minLevel > 1 && (!known || rank < minLevel) {
 				continue
@@ -211,8 +257,12 @@ func collectLogs(ctx context.Context, in LogsIn, fetch logFetcher) LogsOut {
 	if in.IMSI != "" {
 		who = " · imsi " + in.IMSI
 	}
-	out.Summary = fmt.Sprintf("%s · %d мин%s: %d строк (WARNING: %d, ERROR: %d)",
-		strings.Join(in.NFs, ", "), in.Minutes, who, out.Matched, warnings, errs)
+	period := fmt.Sprintf("%d мин", in.Minutes)
+	if !in.from.IsZero() {
+		period = in.from.UTC().Format("2006-01-02 15:04") + "–" + in.to.UTC().Format("2006-01-02 15:04") + " UTC"
+	}
+	out.Summary = fmt.Sprintf("%s · %s%s: %d строк (WARNING: %d, ERROR: %d)",
+		strings.Join(in.NFs, ", "), period, who, out.Matched, warnings, errs)
 	if out.Truncated {
 		out.Summary += fmt.Sprintf(", показаны последние %d", len(out.Lines))
 	}
@@ -335,7 +385,7 @@ func registerLogTools(server *mcp.Server, socket string) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "nf_logs",
 		Description: "Reads logs of Open5GS signalling NFs (AMF, SMF, AUSF, UDM, UDR, PCF, NSSF, BSF, NRF, SCP) " +
-			"for the last N minutes, merged in time order. Use imsi to see one subscriber: registration and its result " +
+			"for the last N minutes or for a period from..to, merged in time order. Use imsi to see one subscriber: registration and its result " +
 			"(AMF), authentication (AUSF), PDU session and the assigned IP (SMF). Use level=warning or error to find problems. " +
 			"Returns at most limit lines, the most recent ones; matched is the total that fitted the filters. Read only.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},

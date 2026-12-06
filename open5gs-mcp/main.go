@@ -134,6 +134,7 @@ func main() {
 		registerBackupTools(server)
 	}
 	registerLogTools(server, socket)                   // nf_logs (logs.go): на хосте сам, в контейнере через агента
+	registerFindTools(server, socket) // find_subscriber (finder.go)
 	shutdown, err := initTracing(context.Background()) // tracing.go
 	if err != nil {
 		log.Fatal(err)
