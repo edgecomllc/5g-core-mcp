@@ -13,6 +13,7 @@ ARG MCP_GIT_SHA
 LABEL org.opencontainers.image.revision="${MCP_GIT_SHA}"
 COPY --from=build /out/open5gs-mcp /open5gs-mcp
 USER 65532:65532
+ENV MCP_VERSION=v1
 EXPOSE 8765
 ENTRYPOINT ["/open5gs-mcp"]
 CMD ["-http", "0.0.0.0:8765"]

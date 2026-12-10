@@ -170,6 +170,88 @@ To check that packets really went through the tunnel, compare eUPF's GTP-U count
 docker compose exec eupf wget -qO- http://127.0.0.1:8080/api/v1/packet_stats | grep rx_gtp_pdu
 ```
 
+## Simulating a day of traffic
+
+`scripts/simulate-traffic.py` plays a day in the life of a small network: subscribers register, use the network and leave, some with broken subscriptions, and now and then a network function fails. It runs one event at a time, with 10 to 15 quiet minutes between the end of one event and the start of the next, so that each event stands apart in time in every network function's log. It is meant for building and testing tools that find incidents in those logs.
+
+Run it on the lab's host, in the directory with `docker-compose.yml`, while the lab is up. Try it first with every event once and short gaps, which takes about 20 minutes:
+
+```bash
+scripts/simulate-traffic.py --once --quick
+```
+
+Then the day-long run, in the background so that it outlives the SSH session:
+
+```bash
+nohup scripts/simulate-traffic.py > /dev/null 2>&1 &
+```
+
+`kill <pid>` ends a run early. The script still restarts any network function it had stopped, stops its UEs and collects the logs. The pid is in `run.json` and on the first line of `timeline.log`.
+
+| Option | Default | |
+|---|---|---|
+| `--duration` | `24h` | No new event starts after this |
+| `--gap` | `10m-15m` | Quiet time from the end of one event to the start of the next, picked at random in the range |
+| `--outage` | `1m-3m` | How long a gNB or network function stays down, or a phone stays off |
+| `--only`, `--skip` | | Event names or categories, comma-separated |
+| `--seed` | random | Repeats a run's choices of events, subscribers and durations |
+| `--target` | `8.8.8.8` | What the UEs ping |
+| `--list` | | Lists the events |
+
+### What a run leaves
+
+Everything goes to `runs/<UTC start time>/` in the lab directory. All times are UTC, like the containers' clocks. Open5GS writes its timestamps without the year, for example `12/02 11:58:11.851`.
+
+| File | Contents |
+|---|---|
+| `events.jsonl` | One line per event: name, category, start and end, subscribers, every step the script took with its time, the log lines the event should cause in each network function (`expected_logs`, regular expressions), the first line that matched each (`observed_logs`), those that never appeared (`missing_logs`), and `verified` |
+| `timeline.log` | The same as readable lines, written while the run goes |
+| `logs/<function>.log` | Each network function's container output since the start of the run, without colour codes, collected at the end |
+| `ueransim/` | The output of every `nr-ue` process and of the gNB |
+| `run.json` | Options, seed, start, end, and how many events were verified |
+
+### Events
+
+A day has about 100 events, a third of them normal and a fifth network faults. In the table, 101 to 120 are the [test subscribers](#test-subscribers).
+
+| Event | Category | What happens | Shows up as |
+|---|---|---|---|
+| `attach-and-browse` | normal | A subscriber registers, gets a session, pings for 20 to 90 s, switches off | AMF `Registration complete`, `Deregistration request`; SMF `UE SUPI[...] DNN[internet] IPv4[...]`, `Removed Session`; eUPF session establishment and deletion |
+| `multi-ue-attach` | normal | 3 to 5 subscribers in one `nr-ue` process | The same, for each |
+| `ims-second-session` | normal | 112 opens and releases a second session on DNN `ims` | SMF `DNN[ims]`, `Removed Session ... DNN:[ims:2]` |
+| `session-reestablish` | normal | A subscriber releases its session and opens a new one | Two SMF sessions in a row |
+| `reregister-with-guti` | normal | A subscriber de-registers and registers again at once | AMF `5G-S_GUTI[...]` |
+| `iot-registration-only` | normal | A device registers without a data session | AMF only |
+| `rate-limited-heavy-use` | anomaly | 105 (1 Mbps) sends about 1 Mbps of pings | No log line: eUPF drops about half the packets |
+| `barred-subscriber-access` | anomaly | Barred 114 registers and uses the network | Like a normal session: the 5G core ignores barring |
+| `registration-storm` | anomaly | 101 to 110 register within half a second | Ten registrations in the same second |
+| `ue-vanishes` | anomaly | A phone is killed without de-registering and comes back after the outage time | Nothing at first, then AMF `known UE by SUCI`, `Holding NG Context`, `Clear NG Context` |
+| `unknown-subscriber` | subscriber error | An IMSI from 160 to 199 that is not provisioned | AMF `Registration reject [7]`; AUSF, UDM and UDR 404s |
+| `wrong-credentials` | subscriber error | 119, wrong K and OPc | AMF `Authentication failure(MAC failure)`, `Authentication reject` |
+| `non-5g-auth-vector` | subscriber error | 118, AMF field 0000 | AMF `Authentication failure(Non-5GS authentication unacceptable)` |
+| `dnn-not-subscribed` | subscriber error | 117, only subscribed to `ims`, asks for `internet` | AMF `Ue requested DNN "internet" Not Supported OR Not Subscribed` |
+| `unsubscribed-dnn-request` | subscriber error | A subscriber asks for `ims`, `corporate` or `iot` | The same AMF warning for that DNN |
+| `unserved-slice-request` | subscriber error | 113 asks for a session on SST 2 | The same AMF warning, `in the Slice` |
+| `no-allowed-slice` | subscriber error | Temporary subscriber 150 has only SST 2 | AMF `No Allowed-NSSAI`, `Registration reject [62]`; `nr-ue` aborts |
+| `ipv6-only-session` | subscriber error | 116 only has IPv6 sessions | SMF `IPv4[] IPv6[...]`, `Cause[Group:1 Cause:0]`; AMF `PDUSessionResourceSetupResponse(Unsuccessful)` |
+| `static-ip-blackhole` | subscriber error | 120 gets 10.46.0.120, which nothing routes back | SMF `IPv4[10.46.0.120]`; no ping replies |
+| `subscriber-deleted-while-attached` | subscriber error | Temporary subscriber 151 is deleted while attached, then registers again | AMF `Registration reject [7]`; UDR `Cannot find SUPI in DB` |
+| `gnb-outage` | network fault | The gNB stops with 2 or 3 UEs attached | AMF `gNB-N2[10.2.0.1] connection refused`, `Number of gNBs is now 0`, later `now 1` |
+| `udr-outage`, `ausf-outage`, `pcf-outage` | network fault | That function is stopped while a UE registers | SCP `No NF-Instance [...]`; AMF `Registration reject [90]`; NRF de-registration and registration |
+| `bsf-outage` | network fault | The BSF is stopped; sessions still work | PCF `HTTP response error [504]`; SCP `No NF-Instance [nbsf-management:PCF]` |
+| `smf-outage` | network fault | The SMF is stopped; UEs register but get no session | AMF `create_sm_context failed() [504]` about once a second; SCP `No NF-Instance [nsmf-pdusession:AMF]` |
+| `smf-crash` | network fault | The SMF is killed with a session up and started 5 to 15 s later. Two outcomes, recorded in `facts`: back within about 10 s, eUPF keeps the old session, which still passes traffic but which no SMF knows; later, eUPF drops the association the new SMF has just set up, and every new session fails until the script restarts eUPF | NRF `No heartbeat`; SMF `Not found [.../release]` and AMF `HTTP response error [404]` when the old session ends. Second outcome: eUPF `association deleted`, `no association`; SMF `PFCP Cause [72]` |
+| `upf-restart` | network fault | eUPF restarts during a ping | SMF `Remote PFCP restarted`, `PFCP restoration` |
+
+Each event starts from the same state: the gNB up, every function healthy, eUPF associated with the SMF and holding no session, no UE running. The script checks this before and after every event and repairs what is off, which shows as `repair:` steps or a `maintenance` record. A UE it starts either switches off, which de-registers it, or is stopped after the network rejected it. A UERANSIM UE that the network has moved to idle cannot reach the AMF again (the gNB logs `AMF selection for UE[...] failed`), so after the gNB outage and `ipv6-only-session` the script registers those IMSIs once more without a session and switches them off.
+
+While a run lasts:
+
+- It uses the test subscribers, adds and deletes 150 and 151, and starts UEs with IMSIs from 160 to 199. Do not run UEs of your own or stop containers: before each event the script stops every `nr-ue` it finds.
+- Network faults stop real containers for up to three minutes. Everything else using the lab, the MCP server for example, sees them too.
+- Some lines appear between events without the script: eUPF logs its healthcheck every 5 minutes, and the network functions renew their NRF subscriptions every 12 hours.
+- If the gNB was not running when the run started, the script stops it at the end.
+
 ## Reaching the components
 
 The host has an address on both lab networks (10.1.0.254 and 10.2.0.254), so code on the host can reach every container address directly:

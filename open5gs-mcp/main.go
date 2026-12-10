@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -111,10 +112,23 @@ func main() {
 
 	addr := flag.String("http", "", "адрес для HTTP, например 0.0.0.0:8765; без флага — stdio")
 	hostProbe := flag.String("host-probe", "", "запустить агент на Unix-сокете (на хосте)")
+	versionFlag := flag.String("version", "", "версия API в URL, например v1; по умолчанию MCP_VERSION или v1")
 	flag.Parse()
 
 	if *hostProbe != "" {
 		log.Fatal(serveHostProbe(*hostProbe))
+	}
+
+	version := *versionFlag
+	if version == "" {
+		version = os.Getenv("MCP_VERSION")
+	}
+	if version == "" {
+		version = "v1"
+	}
+	mcpPath, err := mcpVersionPath(version)
+	if err != nil {
+		log.Fatal(err)
 	}
 
 	socket := os.Getenv("PROBE_SOCKET")
@@ -122,19 +136,9 @@ func main() {
 	if socket != "" {
 		opts = &mcp.ServerOptions{Instructions: subscriberInstructions}
 	}
-	server := mcp.NewServer(&mcp.Implementation{Name: "open5gs-mcp", Version: "v0.0.1"}, opts)
-	mcp.AddTool(server, &mcp.Tool{
-		Name:        "open5gs_status",
-		Description: "Проверяет, какие компоненты ядра Open5GS работают (up) и какие нет (down). Только чтение.",
-	}, Status)
-	if socket != "" {
-		registerProbeTool(server, socket)
-		registerSubscriberTools(server, socket)
-	} else {
-		registerBackupTools(server)
-	}
-	registerLogTools(server, socket)                   // nf_logs (logs.go): на хосте сам, в контейнере через агента
-	registerFindTools(server, socket) // find_subscriber (finder.go)
+	server := mcp.NewServer(&mcp.Implementation{Name: "open5gs-mcp", Version: version}, opts)
+	registerTools(server, socket)
+
 	shutdown, err := initTracing(context.Background()) // tracing.go
 	if err != nil {
 		log.Fatal(err)
@@ -152,8 +156,34 @@ func main() {
 
 	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
 	mux := http.NewServeMux()
-	mux.Handle("/mcp", requireToken(os.Getenv("MCP_TOKEN"), handler))
-	log.Printf("open5gs-mcp: http://%s/mcp", *addr)
+	mux.Handle(mcpPath, requireToken(os.Getenv("MCP_TOKEN"), handler))
+	log.Printf("open5gs-mcp %s: http://%s%s", version, *addr, mcpPath)
 	httpServer := &http.Server{Addr: *addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	log.Fatal(httpServer.ListenAndServe())
+}
+
+// registerTools подключает все инструменты этого процесса.
+// Бэкап вызывает docker здесь. Ping и абоненты ходят в агент хоста, поэтому без сокета их нет.
+func registerTools(server *mcp.Server, socket string) {
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "open5gs_status",
+		Description: "Проверяет, какие компоненты ядра Open5GS работают (up) и какие нет (down). Только чтение.",
+	}, Status)
+	registerBackupTools(server)
+	if socket != "" {
+		registerProbeTool(server, socket)
+		registerSubscriberTools(server, socket)
+	}
+    registerLogTools(server, socket)                   // nf_logs (logs.go): на хосте сам, в контейнере через агента
+	registerFindTools(server, socket) // find_subscriber (finder.go)
+}
+
+var mcpVersionPattern = regexp.MustCompile(`^v[1-9][0-9]*$`)
+
+// mcpVersionPath — путь одной версии. У каждой запущенной версии свой путь, токен общий.
+func mcpVersionPath(version string) (string, error) {
+	if !mcpVersionPattern.MatchString(version) {
+		return "", fmt.Errorf("версия %q: нужна форма v1, v2, …", version)
+	}
+	return "/" + version + "/mcp", nil
 }

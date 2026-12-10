@@ -1,14 +1,16 @@
-name: niit2571-mcp
-
+# Project name comes from install-image.sh: niit2571-mcp-$MCP_VERSION.
+# One project per version, so installing v3 does not replace v1.
 services:
   mcp:
     image: "${MCP_IMAGE:?set MCP_IMAGE}"
+    container_name: "niit2571-mcp-${MCP_VERSION:?set MCP_VERSION}"
     user: "65532:${MCP_PROBE_GID:?set MCP_PROBE_GID}"
     env_file: /etc/niit2571-mcp/mcp.env
     environment:
       PROBE_SOCKET: /run/probe/probe.sock
+      MCP_VERSION: "${MCP_VERSION:?set MCP_VERSION}"
     ports:
-      - "127.0.0.1:${MCP_HOST_PORT:-18080}:8765"
+      - "127.0.0.1:${MCP_HOST_PORT:?set MCP_HOST_PORT}:8765"
     restart: unless-stopped
     read_only: true
     cap_drop: [ALL]

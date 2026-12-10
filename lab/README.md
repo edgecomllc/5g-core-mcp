@@ -84,7 +84,7 @@ The WebUI is at <http://localhost:9999> (login `admin` / `1423`).
 | `open5gs/` | Images built from the Open5GS release: one per network function, `mongodb` and `webui`. `config/` holds each function's config |
 | `ueransim/` | UERANSIM image built from a pinned release; `gnb.yaml` and `ue.yaml` |
 | `mcp/` | Optional MCP server for managing subscribers from Cursor, see its README |
-| `scripts/` | `test-subscribers.sh`: adds or removes 20 test subscribers with different subscription data |
+| `scripts/` | `test-subscribers.sh`: adds or removes 20 test subscribers with different subscription data. `simulate-traffic.py`: a day of subscriber traffic, subscriber errors and network faults, for log analysis (see [Simulating a day of traffic](docs/04-development.md#simulating-a-day-of-traffic)) |
 | `keep-awake/` | Workaround for VMs that wake up late: a systemd service for the host, see its README |
 | `docs/` | Documentation, see below |
 
