@@ -235,10 +235,34 @@ func serveHostProbe(socket string) error {
 		defer cancel()
 		cfg.subscriberHTTP(w, r.WithContext(ctx))
 	})
+	mux.HandleFunc("POST /v1/logs", func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case active <- struct{}{}:
+			defer func() { <-active }()
+		default:
+			http.Error(w, "host probe busy; retry later", http.StatusTooManyRequests)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+		defer cancel()
+		cfg.logsHTTP(w, r.WithContext(ctx))
+	})
 	server := &http.Server{
 		Handler: mux, ReadHeaderTimeout: 3 * time.Second, WriteTimeout: 30 * time.Second,
 		IdleTimeout: 10 * time.Second, MaxHeaderBytes: 4096,
 	}
+	mux.HandleFunc("POST /v1/find", func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case active <- struct{}{}:
+			defer func() { <-active }()
+		default:
+			http.Error(w, "host probe busy; retry later", http.StatusTooManyRequests)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+		defer cancel()
+		cfg.findHTTP(w, r.WithContext(ctx))
+	})
 	log.Printf("host probe: %s", socket)
 	return server.Serve(listener)
 }
