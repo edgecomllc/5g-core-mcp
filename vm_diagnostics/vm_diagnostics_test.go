@@ -58,6 +58,20 @@ func TestVMJournalReturnsCountsWithoutMessages(t *testing.T) {
 	}
 }
 
+func TestVMJournalTimesAndSystemdEvents(t *testing.T) {
+	report := summarizeVMJournal(`{"PRIORITY":"6","_PID":"1","__REALTIME_TIMESTAMP":"1797000002000000","MESSAGE":"demo.service: Scheduled restart job, restart counter is at 2."}
+{"PRIORITY":"6","_PID":"1","__REALTIME_TIMESTAMP":"1797000001000000","MESSAGE":"demo.service: Scheduled restart job, restart counter is at 1."}
+{"PRIORITY":"6","_PID":"1","__REALTIME_TIMESTAMP":"1797000003000000","MESSAGE":"Started Demo Service."}
+{"PRIORITY":"6","_PID":"210","MESSAGE":"Stopped unrelated worker"}
+{"PRIORITY":"4","__REALTIME_TIMESTAMP":"1797000004000000","MESSAGE":"unknown warning"}`)
+	restarts := report.SignalTimes["service_restart_scheduled"]
+	if report.Signals["service_restart_scheduled"] != 2 || report.Signals["service_started"] != 1 ||
+		report.Signals["service_stopped"] != 0 || report.Signals["unclassified_warning"] != 1 ||
+		!restarts.FirstSeen.Equal(time.Unix(1797000001, 0)) || !restarts.LastSeen.Equal(time.Unix(1797000002, 0)) {
+		t.Fatalf("incorrect lifecycle summary: %+v", report)
+	}
+}
+
 func TestVMFail2banFileRespectsTimeWindow(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "fail2ban.log")
 	data := `2026-12-08 16:00:00,000 fail2ban.actions [512]: NOTICE [sshd] Ban 192.0.2.1
@@ -71,6 +85,9 @@ func TestVMFail2banFileRespectsTimeWindow(t *testing.T) {
 	report := readVMFail2banFile(path, since)
 	if report.Entries != 2 || report.Errors != 1 || report.Signals["fail2ban_unban"] != 1 || report.Signals["fail2ban_ban"] != 0 {
 		t.Fatalf("incorrect file summary: %+v", report)
+	}
+	if seen := report.SignalTimes["fail2ban_unban"].FirstSeen; !seen.Equal(time.Date(2026, 12, 10, 15, 0, 0, 0, time.Local)) {
+		t.Fatalf("incorrect fail2ban event time: %v", seen)
 	}
 }
 

@@ -29,24 +29,31 @@ type vmSystemd struct {
 }
 
 type vmUnit struct {
-	Name          string     `json:"name"`
-	LoadState     string     `json:"load_state"`
-	ActiveState   string     `json:"active_state"`
-	SubState      string     `json:"sub_state"`
-	UnitFileState string     `json:"unit_file_state,omitempty"`
-	Result        string     `json:"result,omitempty"`
-	Restarts      *int       `json:"restarts,omitempty"`
-	Journal       *vmJournal `json:"journal,omitempty"`
+	Name                string     `json:"name"`
+	LoadState           string     `json:"load_state"`
+	ActiveState         string     `json:"active_state"`
+	SubState            string     `json:"sub_state"`
+	UnitFileState       string     `json:"unit_file_state,omitempty"`
+	Result              string     `json:"result,omitempty"`
+	Restarts            *int       `json:"restarts,omitempty"`
+	Journal             *vmJournal `json:"journal,omitempty"`
+	WarningErrorJournal *vmJournal `json:"warning_error_journal,omitempty"`
 }
 
 type vmJournal struct {
-	Entries        int            `json:"entries_examined"`
-	Warnings       int            `json:"warning_entries"`
-	Errors         int            `json:"error_or_higher_entries"`
-	Signals        map[string]int `json:"signals,omitempty"`
-	SampleLimited  bool           `json:"sample_limit_reached"`
-	UnreadMessages int            `json:"message_unavailable_entries,omitempty"`
-	Problem        string         `json:"problem,omitempty"`
+	Entries        int                    `json:"entries_examined"`
+	Warnings       int                    `json:"warning_entries"`
+	Errors         int                    `json:"error_or_higher_entries"`
+	Signals        map[string]int         `json:"signals,omitempty"`
+	SignalTimes    map[string]vmEventTime `json:"signal_times,omitempty"`
+	SampleLimited  bool                   `json:"sample_limit_reached"`
+	UnreadMessages int                    `json:"message_unavailable_entries,omitempty"`
+	Problem        string                 `json:"problem,omitempty"`
+}
+
+type vmEventTime struct {
+	FirstSeen time.Time `json:"first_seen"`
+	LastSeen  time.Time `json:"last_seen"`
 }
 
 func readVMSystemd(ctx context.Context, now time.Time) vmSystemd {
@@ -66,6 +73,10 @@ func readVMSystemd(ctx context.Context, now time.Time) vmSystemd {
 			wait.Go(func() {
 				journal := readVMJournal(ctx, out.WindowStart, "--unit="+unit.Name)
 				out.Units[i].Journal = &journal
+			})
+			wait.Go(func() {
+				journal := readVMJournal(ctx, out.WindowStart, "--unit="+unit.Name, "--priority=warning")
+				out.Units[i].WarningErrorJournal = &journal
 			})
 		}
 	}
@@ -138,13 +149,14 @@ func readVMFailedServices(ctx context.Context) ([]string, error) {
 
 func readVMJournal(ctx context.Context, since time.Time, filters ...string) vmJournal {
 	args := []string{"--system", "--no-pager", "--since=" + since.Format("2006-01-02 15:04:05 UTC"),
-		"--lines=" + strconv.Itoa(vmJournalLimit), "--output=json", "--output-fields=PRIORITY,MESSAGE"}
+		"--lines=" + strconv.Itoa(vmJournalLimit), "--output=json", "--output-fields=PRIORITY,MESSAGE,_PID"}
 	data, stderr, err := vmCommand(ctx, "/usr/bin/journalctl", append(args, filters...)...)
+	if strings.Contains(stderr, "No journal files were found") || strings.Contains(stderr, "Permission denied") ||
+		strings.Contains(stderr, "insufficient permissions") {
+		return vmJournal{Problem: "системный журнал отсутствует или недоступен для чтения"}
+	}
 	if err != nil {
 		return vmJournal{Problem: err.Error()}
-	}
-	if strings.Contains(stderr, "No journal files were found") || strings.Contains(stderr, "Permission denied") {
-		return vmJournal{Problem: "системный журнал отсутствует или недоступен для чтения"}
 	}
 	out := summarizeVMJournal(string(data))
 	if strings.TrimSpace(stderr) != "" && out.Problem == "" {
@@ -160,8 +172,10 @@ func summarizeVMJournal(data string) vmJournal {
 			continue
 		}
 		var entry struct {
-			Priority string          `json:"PRIORITY"`
-			Message  json.RawMessage `json:"MESSAGE"`
+			Priority  string          `json:"PRIORITY"`
+			Message   json.RawMessage `json:"MESSAGE"`
+			PID       string          `json:"_PID"`
+			Timestamp string          `json:"__REALTIME_TIMESTAMP"`
 		}
 		if json.Unmarshal([]byte(line), &entry) != nil {
 			out.Problem = "часть строк journalctl не удалось прочитать"
@@ -175,7 +189,11 @@ func summarizeVMJournal(data string) vmJournal {
 		if json.Unmarshal(entry.Message, &message) != nil || len(message) == 0 {
 			out.UnreadMessages++
 		}
-		out.observe(priority, message)
+		var timestamp time.Time
+		if microseconds, err := strconv.ParseInt(entry.Timestamp, 10, 64); err == nil && microseconds > 0 {
+			timestamp = time.UnixMicro(microseconds).UTC()
+		}
+		out.observe(priority, message, timestamp, entry.PID == "1")
 	}
 	out.SampleLimited = out.Entries >= vmJournalLimit
 	return out
@@ -233,12 +251,12 @@ func readVMFail2banFile(path string, since time.Time) vmJournal {
 		case "WARNING":
 			priority = 4
 		}
-		out.observe(priority, message)
+		out.observe(priority, message, stamp.UTC(), false)
 	}
 	return out
 }
 
-func (j *vmJournal) observe(priority int, message string) {
+func (j *vmJournal) observe(priority int, message string, timestamp time.Time, fromSystemd bool) {
 	j.Entries++
 	switch {
 	case priority >= 0 && priority <= 3:
@@ -247,7 +265,7 @@ func (j *vmJournal) observe(priority int, message string) {
 		j.Warnings++
 	}
 	// Log messages are untrusted and may contain addresses, usernames or secrets.
-	// Return counts with fixed labels and never copy the messages to the MCP response.
+	// Expose fixed labels and timestamps. Keep original message text on the host.
 	message = strings.ToLower(message)
 	var signal string
 	switch {
@@ -257,19 +275,46 @@ func (j *vmJournal) observe(priority int, message string) {
 		signal = "storage_full"
 	case strings.Contains(message, "i/o error"), strings.Contains(message, "filesystem error"):
 		signal = "storage_io_error"
-	case strings.Contains(message, "authentication failure"), strings.Contains(message, "failed password"), strings.Contains(message, "invalid user"):
+	case strings.Contains(message, "authentication failure"), strings.Contains(message, "failed password"),
+		strings.Contains(message, "failed publickey"), strings.Contains(message, "invalid user"):
 		signal = "ssh_auth_failure"
-	case strings.Contains(message, "failed with result"), strings.Contains(message, "main process exited"), strings.Contains(message, "failed to start"):
+	case strings.Contains(message, "failed with result"), strings.Contains(message, "failed to start"),
+		strings.Contains(message, "main process exited") && !strings.Contains(message, "status=0/success"):
 		signal = "service_failure"
+	case fromSystemd && strings.Contains(message, "scheduled restart job"):
+		signal = "service_restart_scheduled"
+	case fromSystemd && strings.HasPrefix(message, "started "):
+		signal = "service_started"
+	case fromSystemd && strings.HasPrefix(message, "stopped "):
+		signal = "service_stopped"
 	case strings.Contains(message, "] ban "), strings.Contains(message, "] restore ban "):
 		signal = "fail2ban_ban"
 	case strings.Contains(message, "] unban "):
 		signal = "fail2ban_unban"
+	case priority >= 0 && priority <= 3:
+		signal = "unclassified_error"
+	case priority == 4:
+		signal = "unclassified_warning"
 	}
-	if signal != "" {
-		if j.Signals == nil {
-			j.Signals = map[string]int{}
-		}
-		j.Signals[signal]++
+	if signal == "" {
+		return
 	}
+	if j.Signals == nil {
+		j.Signals = map[string]int{}
+	}
+	j.Signals[signal]++
+	if timestamp.IsZero() {
+		return
+	}
+	if j.SignalTimes == nil {
+		j.SignalTimes = map[string]vmEventTime{}
+	}
+	eventTime := j.SignalTimes[signal]
+	if eventTime.FirstSeen.IsZero() || timestamp.Before(eventTime.FirstSeen) {
+		eventTime.FirstSeen = timestamp
+	}
+	if timestamp.After(eventTime.LastSeen) {
+		eventTime.LastSeen = timestamp
+	}
+	j.SignalTimes[signal] = eventTime
 }
