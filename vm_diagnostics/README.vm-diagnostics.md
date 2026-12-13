@@ -89,29 +89,4 @@ env -u PROBE_SOCKET MCP_VM_DIAGNOSTICS_ONLY=1 \
 ```
 
 Для обычного расширенного запуска уберите `MCP_VM_DIAGNOSTICS_ONLY=1` и используйте параметры вашего экземпляра MCP. На этапе проверки держите тестовый процесс в отдельном терминале и завершите его через `Ctrl+C`.
-
-## Новый чат Codex
-
-Откройте SSH-туннель поверх WireGuard в отдельном окне. Подставьте фактический адрес `server1` и порт тестового экземпляра.
-
-```powershell
-ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:18081:127.0.0.1:18081 devel@10.1.18.11
-```
-
-Добавьте в настройки локального Codex отдельное подключение. `bearer_token_env_var` содержит имя переменной окружения.
-
-```toml
-[mcp_servers.niit2571_vm]
-url = "http://127.0.0.1:18081/v1/mcp"
-bearer_token_env_var = "NIIT2571_VM_TOKEN"
-enabled_tools = ["vm_diagnostics"]
-```
-
-Перед запуском нового локального чата передайте тот же токен процессу Codex. Для Codex CLI в PowerShell это можно сделать так.
-
-```powershell
-$env:NIIT2571_VM_TOKEN = Read-Host 'Токен тестового MCP' -MaskInput
-codex
-```
-
-В новом чате команда `/mcp` покажет доступные серверы. Затем отправьте запрос о проверке VM и сверьте хост, время замера и разделы отчёта. [Настройка MCP в Codex](https://learn.chatgpt.com/docs/extend/mcp)
+мя замера и разделы отчёта. [Настройка MCP в Codex](https://learn.chatgpt.com/docs/extend/mcp)
