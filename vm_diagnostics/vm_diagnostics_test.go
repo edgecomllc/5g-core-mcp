@@ -47,7 +47,7 @@ func TestVMJournalReturnsCountsWithoutMessages(t *testing.T) {
 	report := summarizeVMJournal(`{"PRIORITY":"4","MESSAGE":"Failed password for demo from 192.0.2.5"}
 {"PRIORITY":"3","MESSAGE":"oom-kill: example"}
 {"PRIORITY":"6","MESSAGE":"[sshd] Ban 192.0.2.5"}
-{"PRIORITY":"5","MESSAGE":null}`)
+{"PRIORITY":"5","MESSAGE":null}`, false)
 	if report.Entries != 4 || report.Warnings != 1 || report.Errors != 1 || report.UnreadMessages != 1 ||
 		report.Signals["ssh_auth_failure"] != 1 || report.Signals["out_of_memory"] != 1 || report.Signals["fail2ban_ban"] != 1 {
 		t.Fatalf("incorrect journal summary: %+v", report)
@@ -63,12 +63,42 @@ func TestVMJournalTimesAndSystemdEvents(t *testing.T) {
 {"PRIORITY":"6","_PID":"1","__REALTIME_TIMESTAMP":"1797000001000000","MESSAGE":"demo.service: Scheduled restart job, restart counter is at 1."}
 {"PRIORITY":"6","_PID":"1","__REALTIME_TIMESTAMP":"1797000003000000","MESSAGE":"Started Demo Service."}
 {"PRIORITY":"6","_PID":"210","MESSAGE":"Stopped unrelated worker"}
-{"PRIORITY":"4","__REALTIME_TIMESTAMP":"1797000004000000","MESSAGE":"unknown warning"}`)
+{"PRIORITY":"4","__REALTIME_TIMESTAMP":"1797000004000000","MESSAGE":"unknown warning"}`, false)
 	restarts := report.SignalTimes["service_restart_scheduled"]
 	if report.Signals["service_restart_scheduled"] != 2 || report.Signals["service_started"] != 1 ||
 		report.Signals["service_stopped"] != 0 || report.Signals["unclassified_warning"] != 1 ||
 		!restarts.FirstSeen.Equal(time.Unix(1797000001, 0)) || !restarts.LastSeen.Equal(time.Unix(1797000002, 0)) {
 		t.Fatalf("incorrect lifecycle summary: %+v", report)
+	}
+}
+
+func TestVMJournalExcerptsGroupSanitizedWarnings(t *testing.T) {
+	report := summarizeVMJournal(`{"PRIORITY":"4","__REALTIME_TIMESTAMP":"1797000002000000","MESSAGE":"Failed password for demo from 192.0.2.5 token=first-secret"}
+{"PRIORITY":"4","__REALTIME_TIMESTAMP":"1797000001000000","MESSAGE":"Failed password for other from 2001:db8::1 token=second-secret"}
+{"PRIORITY":"3","__REALTIME_TIMESTAMP":"1797000003000000","MESSAGE":"connection closed\nAuthorization: Bearer confidential-bearer"}
+{"PRIORITY":"6","MESSAGE":"informational record"}`, true)
+	if report.Warnings != 2 || report.Errors != 1 || len(report.MessageGroups) != 2 {
+		t.Fatalf("incorrect excerpts: %+v", report)
+	}
+	warning := report.MessageGroups[1]
+	if warning.Message != "Failed password for [user] from [address] token=[redacted]" || warning.Count != 2 ||
+		!warning.FirstSeen.Equal(time.Unix(1797000001, 0)) || !warning.LastSeen.Equal(time.Unix(1797000002, 0)) {
+		t.Fatalf("incorrect warning group: %+v", warning)
+	}
+	if got := report.MessageGroups[0].Message; got != "connection closed Authorization=[redacted]" {
+		t.Fatalf("unexpected error excerpt: %q", got)
+	}
+}
+
+func TestVMJournalExcerptsAreBounded(t *testing.T) {
+	groups := make(vmLogGroups)
+	for i := 0; i < vmJournalMessageLimit+2; i++ {
+		groups.add(4, string(rune('a'+i)), time.Time{})
+	}
+	groups.add(3, strings.Repeat("я", vmJournalMessageLength+5), time.Time{})
+	kept, omitted := groups.summary()
+	if len(kept) != vmJournalMessageLimit || omitted != 3 || len([]rune(kept[0].Message)) != vmJournalMessageLength+1 || kept[0].Priority != 3 {
+		t.Fatalf("unexpected message limits: kept=%d omitted=%d first=%+v", len(kept), omitted, kept[0])
 	}
 }
 
@@ -88,6 +118,9 @@ func TestVMFail2banFileRespectsTimeWindow(t *testing.T) {
 	}
 	if seen := report.SignalTimes["fail2ban_unban"].FirstSeen; !seen.Equal(time.Date(2026, 12, 10, 15, 0, 0, 0, time.Local)) {
 		t.Fatalf("incorrect fail2ban event time: %v", seen)
+	}
+	if len(report.MessageGroups) != 1 || report.MessageGroups[0].Message != "action failed" {
+		t.Fatalf("incorrect fail2ban error excerpt: %+v", report.MessageGroups)
 	}
 }
 

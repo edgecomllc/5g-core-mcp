@@ -5,14 +5,23 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
+	"regexp"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
-const vmJournalLimit = 200
+const (
+	vmJournalLimit         = 200
+	vmJournalMessageLimit  = 6
+	vmJournalMessageLength = 240
+)
 
 var vmUnits = []string{
 	"fail2ban.service", "ssh.service", "sshd.service", "docker.service", "containerd.service",
@@ -49,11 +58,39 @@ type vmJournal struct {
 	SampleLimited  bool                   `json:"sample_limit_reached"`
 	UnreadMessages int                    `json:"message_unavailable_entries,omitempty"`
 	Problem        string                 `json:"problem,omitempty"`
+	MessageGroups  []vmLogMessage         `json:"message_groups,omitempty"`
+	OmittedGroups  int                    `json:"message_groups_omitted,omitempty"`
 }
 
 type vmEventTime struct {
-	FirstSeen time.Time `json:"first_seen"`
-	LastSeen  time.Time `json:"last_seen"`
+	FirstSeen time.Time `json:"first_seen,omitzero"`
+	LastSeen  time.Time `json:"last_seen,omitzero"`
+}
+
+type vmLogMessage struct {
+	Priority int    `json:"priority"`
+	Message  string `json:"message"`
+	Count    int    `json:"count"`
+	vmEventTime
+}
+
+type vmLogKey struct {
+	priority int
+	message  string
+}
+
+type vmLogGroups map[vmLogKey]vmLogMessage
+
+func (t *vmEventTime) include(stamp time.Time) {
+	if stamp.IsZero() {
+		return
+	}
+	if t.FirstSeen.IsZero() || stamp.Before(t.FirstSeen) {
+		t.FirstSeen = stamp
+	}
+	if stamp.After(t.LastSeen) {
+		t.LastSeen = stamp
+	}
 }
 
 func readVMSystemd(ctx context.Context, now time.Time) vmSystemd {
@@ -158,15 +195,19 @@ func readVMJournal(ctx context.Context, since time.Time, filters ...string) vmJo
 	if err != nil {
 		return vmJournal{Problem: err.Error()}
 	}
-	out := summarizeVMJournal(string(data))
+	out := summarizeVMJournal(string(data), slices.Contains(filters, "--priority=warning"))
 	if strings.TrimSpace(stderr) != "" && out.Problem == "" {
 		out.Problem = "journalctl сообщил о проблеме при чтении журнала"
 	}
 	return out
 }
 
-func summarizeVMJournal(data string) vmJournal {
+func summarizeVMJournal(data string, includeMessages bool) vmJournal {
 	var out vmJournal
+	var groups vmLogGroups
+	if includeMessages {
+		groups = make(vmLogGroups)
+	}
 	for _, line := range strings.Split(strings.TrimSpace(data), "\n") {
 		if line == "" || line == "-- No entries --" {
 			continue
@@ -194,18 +235,26 @@ func summarizeVMJournal(data string) vmJournal {
 			timestamp = time.UnixMicro(microseconds).UTC()
 		}
 		out.observe(priority, message, timestamp, entry.PID == "1")
+		groups.add(priority, message, timestamp)
 	}
 	out.SampleLimited = out.Entries >= vmJournalLimit
+	out.MessageGroups, out.OmittedGroups = groups.summary()
 	return out
 }
 
 func readVMFail2banFile(path string, since time.Time) vmJournal {
 	const maxBytes = 128 << 10
 	info, err := os.Stat(path)
+	if os.IsNotExist(err) {
+		return vmJournal{Problem: "файловый журнал fail2ban отсутствует"}
+	}
 	if err != nil || !info.Mode().IsRegular() {
 		return vmJournal{Problem: "файловый журнал fail2ban недоступен"}
 	}
 	file, err := os.Open(path)
+	if os.IsPermission(err) {
+		return vmJournal{Problem: "у процесса MCP нет прав на чтение файлового журнала fail2ban"}
+	}
 	if err != nil {
 		return vmJournal{Problem: "не удалось открыть файловый журнал fail2ban"}
 	}
@@ -220,6 +269,7 @@ func readVMFail2banFile(path string, since time.Time) vmJournal {
 		return vmJournal{Problem: "не удалось прочитать файловый журнал fail2ban"}
 	}
 	var out vmJournal
+	groups := make(vmLogGroups)
 	lines := string(data)
 	if offset > 0 {
 		out.SampleLimited = true
@@ -246,13 +296,18 @@ func readVMFail2banFile(path string, since time.Time) vmJournal {
 		level, message, _ := strings.Cut(strings.TrimSpace(content), " ")
 		priority := -1
 		switch level {
-		case "CRITICAL", "ERROR":
+		case "CRITICAL":
+			priority = 2
+		case "ERROR":
 			priority = 3
 		case "WARNING":
 			priority = 4
 		}
-		out.observe(priority, message, stamp.UTC(), false)
+		stamp = stamp.UTC()
+		out.observe(priority, message, stamp, false)
+		groups.add(priority, message, stamp)
 	}
+	out.MessageGroups, out.OmittedGroups = groups.summary()
 	return out
 }
 
@@ -265,7 +320,7 @@ func (j *vmJournal) observe(priority int, message string, timestamp time.Time, f
 		j.Warnings++
 	}
 	// Log messages are untrusted and may contain addresses, usernames or secrets.
-	// Expose fixed labels and timestamps. Keep original message text on the host.
+	// Classify full messages locally. MCP receives bounded, sanitized excerpts separately.
 	message = strings.ToLower(message)
 	var signal string
 	switch {
@@ -310,11 +365,89 @@ func (j *vmJournal) observe(priority int, message string, timestamp time.Time, f
 		j.SignalTimes = map[string]vmEventTime{}
 	}
 	eventTime := j.SignalTimes[signal]
-	if eventTime.FirstSeen.IsZero() || timestamp.Before(eventTime.FirstSeen) {
-		eventTime.FirstSeen = timestamp
-	}
-	if timestamp.After(eventTime.LastSeen) {
-		eventTime.LastSeen = timestamp
-	}
+	eventTime.include(timestamp)
 	j.SignalTimes[signal] = eventTime
+}
+
+func (groups vmLogGroups) add(priority int, message string, stamp time.Time) {
+	if groups == nil || priority < 0 || priority > 4 {
+		return
+	}
+	message = sanitizeVMLogMessage(message)
+	if message == "" {
+		return
+	}
+	key := vmLogKey{priority: priority, message: message}
+	group := groups[key]
+	group.Priority = priority
+	group.Message = message
+	group.Count++
+	group.include(stamp)
+	groups[key] = group
+}
+
+func (groups vmLogGroups) summary() ([]vmLogMessage, int) {
+	if len(groups) == 0 {
+		return nil, 0
+	}
+	result := make([]vmLogMessage, 0, len(groups))
+	for _, group := range groups {
+		result = append(result, group)
+	}
+	sort.Slice(result, func(i, j int) bool {
+		left, right := result[i], result[j]
+		if left.Priority != right.Priority {
+			return left.Priority < right.Priority
+		}
+		if left.Count != right.Count {
+			return left.Count > right.Count
+		}
+		if !left.LastSeen.Equal(right.LastSeen) {
+			return left.LastSeen.After(right.LastSeen)
+		}
+		return left.Message < right.Message
+	})
+	kept := min(len(result), vmJournalMessageLimit)
+	result = result[:kept]
+	for i := range result {
+		characters := []rune(result[i].Message)
+		if len(characters) > vmJournalMessageLength {
+			result[i].Message = string(characters[:vmJournalMessageLength]) + "…"
+		}
+	}
+	return result, len(groups) - kept
+}
+
+var (
+	vmLogHeader    = regexp.MustCompile(`(?i)\b(authorization|proxy-authorization|cookie|set-cookie|command)\s*[:=].*`)
+	vmLogSecret    = regexp.MustCompile(`(?i)\b([\w.-]*(?:password|passwd|passphrase|token|secret|api[-_]?key|session[-_]?id)[\w.-]*|user(?:name)?)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)`)
+	vmLogToken     = regexp.MustCompile(`(?i)\b(?:bearer\s+|gh[pousr]_|github_pat_|sk-|mcp_)[a-z0-9_./+\-=]{8,}`)
+	vmLogURL       = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://[^\s<>]+`)
+	vmLogEmail     = regexp.MustCompile(`(?i)[a-z0-9_.+%-]+@[a-z0-9.-]+\.[a-z]{2,}`)
+	vmLogLoginName = regexp.MustCompile(`(?i)(\b(?:for(?: invalid user)?|invalid user)\s+)\S+(\s+from\s+)`)
+	vmLogIPv4      = regexp.MustCompile(`\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b`)
+	vmLogIPv6      = regexp.MustCompile(`[a-fA-F0-9:.]+(?:%[\w.-]+)?`)
+)
+
+func sanitizeVMLogMessage(message string) string {
+	if strings.Contains(message, "PRIVATE KEY-----") {
+		return "[private key redacted]"
+	}
+	message = strings.Join(strings.FieldsFunc(message, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r)
+	}), " ")
+	message = vmLogHeader.ReplaceAllString(message, "${1}=[redacted]")
+	message = vmLogSecret.ReplaceAllString(message, "${1}=[redacted]")
+	message = vmLogToken.ReplaceAllString(message, "[redacted]")
+	message = vmLogURL.ReplaceAllString(message, "[url]")
+	message = vmLogEmail.ReplaceAllString(message, "[email]")
+	message = vmLogLoginName.ReplaceAllString(message, "${1}[user]${2}")
+	message = vmLogIPv6.ReplaceAllStringFunc(message, func(candidate string) string {
+		address := strings.TrimRight(candidate, ".")
+		if ip, err := netip.ParseAddr(address); err == nil && ip.Is6() {
+			return "[address]" + candidate[len(address):]
+		}
+		return candidate
+	})
+	return vmLogIPv4.ReplaceAllString(message, "[address]")
 }
