@@ -2,7 +2,7 @@
 
 **English** · [Русский](#niit-2571--mcp-сервер-для-компактного-5g-ядра)
 
-> Student project (MIEM HSE): an MCP server through which an AI agent operates a compact
+> This repo is a student's project (MIEM HSE): an MCP server through which an AI agent operates a compact
 > 5G core and investigates subscriber problems. The lab runs Open5GS, but the server works
 > with the core only through Docker, the subscriber database and NF logs, so the approach
 > is not tied to Open5GS.
