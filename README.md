@@ -1,4 +1,4 @@
-# niit-2571 · MCP server for a compact 5G core
+# NRU HSE · niit-2571 · MCP server for a compact 5G core
 
 **English** · [Русский](#niit-2571--mcp-сервер-для-компактного-5g-ядра)
 
